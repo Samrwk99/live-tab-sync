@@ -1,0 +1,52 @@
+name: Version file and tag
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: version
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Rename version file and tag
+        run: |
+          set -euo pipefail
+          V=$(jq -r .version manifest.json)
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Bad version: $V"; exit 1; }
+          NEW="extension-$V.txt"
+          OLD=$(ls extension-[0-9]*.txt 2>/dev/null | head -n1 || true)
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -z "$OLD" ]; then
+            echo "Extension version $V" > "$NEW"
+            git add "$NEW"
+          elif [ "$OLD" != "$NEW" ]; then
+            OLDV=${OLD#extension-}; OLDV=${OLDV%.txt}
+            git mv "$OLD" "$NEW"
+            sed -i "s/${OLDV//./\\.}/$V/g" "$NEW"
+            git add "$NEW"
+          fi
+          if ! git diff --cached --quiet; then
+            git commit -m "Set version file to $V"
+            git push origin HEAD:main
+          fi
+
+          TAG="v$V"
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git tag -a "$TAG" -m "Extension $V"
+            git push origin "$TAG"
+          fi

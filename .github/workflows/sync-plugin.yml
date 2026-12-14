@@ -1,0 +1,29 @@
+name: Sync plugin to live-tab-sync-plugin
+
+on:
+  push:
+    branches: [plugin]
+  workflow_dispatch:
+
+concurrency:
+  group: sync-plugin
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push to live-tab-sync-plugin
+        env:
+          DEPLOY_KEY: ${{ secrets.PLUGIN_DEPLOY_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$DEPLOY_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+          git remote add plugin-repo git@github.com:Samrwk99/live-tab-sync-plugin.git
+          git push plugin-repo HEAD:main --force

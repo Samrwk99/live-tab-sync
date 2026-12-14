@@ -11,7 +11,7 @@ It has two parts, and **both are required**. They live in two branches of the sa
 
 **The plugin and the extension must be the same version.** Each folder has a version file in its root: `plugin-x.y.z.txt` in the plugin folder and `extension-x.y.z.txt` in the extension folder (for example `plugin-1.4.0.txt` and `extension-1.4.0.txt`). Check that the numbers match after installing or updating, and always update both parts together.
 
-Tested against SillyTavern **1.19.0** (release branch). Requires Node 20+.
+Tested against SillyTavern release **1.19.0**. Requires Node 20+.
 
 ---
 

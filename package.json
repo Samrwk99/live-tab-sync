@@ -1,0 +1,11 @@
+{
+    "name": "live-tab-sync",
+    "version": "1.4.0",
+    "description": "SillyTavern server plugin for Live Tab Sync: keeps every tab/device connected to the same server in sync in real time.",
+    "type": "module",
+    "main": "index.js",
+    "license": "AGPL-3.0",
+    "engines": {
+        "node": ">=20"
+    }
+}

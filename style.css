@@ -1,0 +1,111 @@
+.lts-settings h4 {
+    margin: 0.8em 0 0.3em;
+}
+
+.lts-settings small {
+    display: block;
+    opacity: 0.8;
+    margin-bottom: 0.3em;
+}
+
+.lts-status-pill {
+    font-size: 0.75em;
+    padding: 1px 8px;
+    border-radius: 10px;
+    margin-left: auto;
+    margin-right: 8px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    opacity: 0.85;
+}
+
+.lts-status-pill.lts-online {
+    color: #3fb950;
+    border-color: #3fb950;
+}
+
+.lts-status-pill.lts-offline {
+    color: #d29922;
+    border-color: #d29922;
+}
+
+.lts-status-line {
+    margin: 0.3em 0;
+}
+
+.lts-tabs {
+    font-size: 0.85em;
+    opacity: 0.85;
+    margin-bottom: 0.5em;
+}
+
+.lts-event-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 2px 10px;
+    margin-top: 0.4em;
+}
+
+.lts-event-grid select {
+    min-width: 0;
+    padding: 1px 4px;
+    margin: 0;
+}
+
+.lts-event-grid label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 0.85em;
+}
+
+#lts-dot {
+    position: fixed;
+    left: 6px;
+    bottom: 6px;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    z-index: 3000;
+    background: #8b949e;
+    opacity: 0.75;
+    cursor: help;
+    pointer-events: auto;
+}
+
+#lts-dot.lts-online {
+    background: #3fb950;
+}
+
+#lts-dot.lts-busy {
+    background: #58a6ff;
+}
+
+#lts-dot.lts-offline {
+    background: #d29922;
+}
+
+body.lts-spectating #send_textarea {
+    opacity: 0.85;
+}
+
+/* Messages being edited in another tab */
+#chat .mes.lts-locked { position: relative; }
+#chat .mes.lts-locked::after {
+    content: attr(data-lts-badge);
+    position: absolute;
+    top: 4px;
+    right: 8px;
+    font-size: 0.75em;
+    padding: 1px 8px;
+    border-radius: 10px;
+    background: var(--SmartThemeBlurTintColor, #333);
+    color: var(--SmartThemeBodyColor, #ddd);
+    border: 1px solid var(--SmartThemeBorderColor, #666);
+    opacity: 0.9;
+    pointer-events: none;
+}
+#chat .mes.lts-locked :is(.mes_edit, .mes_edit_delete, .mes_delete, .swipe_left, .swipe_right) {
+    opacity: 0.35;
+    cursor: not-allowed;
+}

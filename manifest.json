@@ -1,0 +1,12 @@
+{
+    "display_name": "Live Tab Sync",
+    "loading_order": 1,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "Live Tab Sync",
+    "version": "1.4.0",
+    "homePage": "",
+    "auto_update": false
+}

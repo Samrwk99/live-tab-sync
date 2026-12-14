@@ -1,0 +1,5 @@
+Live Tab Sync extension 1.4.0
+
+The server plugin and the UI extension must be the same version:
+the plugin folder has plugin-1.4.0.txt and the extension folder has extension-1.4.0.txt.
+If the numbers differ, replace the older folder with the one from the 1.4.0 zips.

@@ -1,0 +1,55 @@
+<div class="lts-settings">
+    <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+            <b>Live Tab Sync</b>
+            <span class="lts-status-pill" data-lts="status-pill">offline</span>
+            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+            <div class="lts-status-line" data-lts="status-line">Not connected.</div>
+            <div class="lts-tabs" data-lts="tabs"></div>
+
+            <label class="checkbox_label">
+                <input type="checkbox" data-lts-setting="enabled">
+                <span>Enabled (takes effect after reloading the page)</span>
+            </label>
+
+            <h4>When the tab that started a reply closes</h4>
+            <select class="text_pole" data-lts-setting="ownerClosePolicy">
+                <option value="continue">Always continue and save the reply</option>
+                <option value="room-empty">Stop when no tabs remain in the chat</option>
+                <option value="owner-leaves">Stop when the starting tab leaves</option>
+            </select>
+            <label>
+                <span>Maximum reply duration (minutes)</span>
+                <input type="number" class="text_pole" min="1" max="240" step="1" data-lts-setting="maxMinutes">
+            </label>
+            <label class="checkbox_label">
+                <input type="checkbox" data-lts-setting="runMissedPostprocess">
+                <span>Run missed post-processing (Summarize, TTS, Quick Reply automation…) once when a reply finished without its tab</span>
+            </label>
+
+            <h4>Events in other tabs (spectators)</h4>
+            <small>Spectator tabs show updates but normally don't fire the events that make extensions act, so side effects only happen once. Turn events on only for extensions that need them in every tab.</small>
+            <select class="text_pole" data-lts-setting="spectatorTier">
+                <option value="minimal">Minimal: no extension events (recommended)</option>
+                <option value="visual">Visual: stream tokens and message updates</option>
+                <option value="everything">Everything (TTS, summaries, QR automation may run in every tab)</option>
+            </select>
+            <div class="lts-event-grid" data-lts="events"></div>
+
+            <h4>Live settings keys</h4>
+            <small>Settings that are pushed to other tabs immediately (one per line). By default this is the Author's Note defaults and character notes.</small>
+            <textarea class="text_pole textarea_compact" rows="5" data-lts-setting="liveKeys"></textarea>
+
+            <label class="checkbox_label">
+                <input type="checkbox" data-lts-setting="showStatus">
+                <span>Show the status dot</span>
+            </label>
+            <label class="checkbox_label">
+                <input type="checkbox" data-lts-setting="debug">
+                <span>Debug logging in the browser console</span>
+            </label>
+        </div>
+    </div>
+</div>

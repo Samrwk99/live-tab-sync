@@ -1,0 +1,181 @@
+import { state, PLUGIN_BASE, specKey, log, toast } from './state.js';
+import * as socket from './socket.js';
+import { consumeArm, deniedGeneration, generationMeta, recoverFromDenial } from './owner.js';
+import { resync } from './room.js';
+import { observe } from './entities.js';
+import { confirmSaved } from './editing.js';
+
+const GENERATE_TARGETS = new Set([
+    '/api/backends/chat-completions/generate',
+    '/api/backends/text-completions/generate',
+    '/api/backends/kobold/generate',
+    '/api/novelai/generate',
+]);
+const SAVE_TARGETS = new Set(['/api/chats/save', '/api/chats/group/save']);
+const OBSERVED = new Set([
+    '/api/characters/create', '/api/characters/import', '/api/characters/duplicate', '/api/characters/edit',
+    '/api/characters/edit-attribute', '/api/characters/merge-attributes', '/api/characters/edit-avatar',
+    '/api/characters/rename', '/api/characters/delete',
+    '/api/groups/create', '/api/groups/edit', '/api/groups/delete',
+    '/api/chats/rename', '/api/chats/delete', '/api/chats/group/delete', '/api/chats/import', '/api/chats/group/import',
+    '/api/presets/save', '/api/presets/delete', '/api/presets/restore',
+    '/api/worldinfo/edit', '/api/worldinfo/delete', '/api/worldinfo/import',
+    '/api/quick-replies/save', '/api/quick-replies/delete',
+    '/api/settings/save',
+    '/api/avatars/upload', '/api/avatars/delete',
+]);
+
+let installed = false;
+let originalFetch = null;
+
+function pathOf(input) {
+    try {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : null;
+        if (!url) return null;
+        const parsed = new URL(url, location.href);
+        if (parsed.origin !== location.origin) return null;
+        return parsed.pathname;
+    } catch {
+        return null;
+    }
+}
+
+function bodyType(init) {
+    if (typeof init?.body !== 'string') return undefined;
+    try {
+        return JSON.parse(init.body)?.type;
+    } catch {
+        return undefined;
+    }
+}
+
+function withHeaders(init, extra) {
+    const headers = new Headers(init?.headers ?? {});
+    for (const [key, value] of Object.entries(extra)) {
+        if (value !== undefined && value !== null) headers.set(key, String(value));
+    }
+    return { ...init, headers };
+}
+
+function synthetic(status, body) {
+    return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+async function handleGenerate(path, input, init) {
+    if (deniedGeneration()) {
+        setTimeout(recoverFromDenial, 1500);
+        return synthetic(409, { error: { message: 'This chat is busy in another tab.' } });
+    }
+    const op = state.connected ? consumeArm(bodyType(init)) : null;
+    if (!op) return originalFetch(input, init);
+
+    const signal = init?.signal;
+    if (signal) {
+        signal.addEventListener('abort', () => socket.send({ t: 'stop', opId: op.opId }), { once: true });
+    }
+    const routed = withHeaders(init, {
+        'X-LTS-Target': path,
+        'X-LTS-Op': op.opId,
+        'X-LTS-Tab': state.tabId,
+        'X-LTS-Meta': encodeURIComponent(JSON.stringify(generationMeta())),
+    });
+    log.debug('routing generation through plugin', path, op.opId);
+    const res = await originalFetch(`${PLUGIN_BASE}/proxy/generate`, routed);
+    // A reply the plugin forwarded from SillyTavern carries X-LTS-Stream, whatever its status (a provider's own
+    // 404 must not be repeated). Without it, a 404 or an lts-* error means the plugin itself could not route this.
+    const broken = !res.headers.has('X-LTS-Stream') && await proxyBroken(res);
+    if (broken) {
+        log.warn('plugin cannot route generations right now; generating without sync');
+        state.op = null;
+        socket.send({ t: 'lock.release', opId: op.opId, force: true });
+        return originalFetch(input, init);
+    }
+    return res;
+}
+
+/** True if a proxied save failed because of the proxy itself (not because the chat could not be saved). */
+async function proxyBroken(res) {
+    if (res.status === 404) return true;
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+        let error = null;
+        try { error = await res.clone().json(); } catch { /* not JSON: a gateway answered, not SillyTavern */ }
+        return !error || String(error.error || '').startsWith('lts-');
+    }
+    if (res.status === 500) {
+        try { return String((await res.clone().json())?.error || '').startsWith('lts-'); } catch { return false; }
+    }
+    return false;
+}
+
+async function handleSave(path, input, init) {
+    if (!state.connected) return originalFetch(input, init);
+    const room = state.room;
+    const routed = withHeaders(init, {
+        'X-LTS-Target': path,
+        'X-LTS-Tab': state.tabId,
+        'X-LTS-Room-Hint': room?.joined ? encodeURIComponent(room.local) : '',
+        'X-LTS-Rev': room?.joined ? room.rev : '',
+    });
+    let res;
+    try {
+        res = await originalFetch(`${PLUGIN_BASE}/proxy/save`, routed);
+    } catch (error) {
+        log.warn('proxy save failed, falling back to direct save', error);
+        return originalFetch(input, init);
+    }
+    if (await proxyBroken(res)) {
+        // Saving a chat sends the whole chat, so repeating it directly is safe and keeps the user's work.
+        log.warn('proxy save unavailable; saving directly', res.status);
+        return originalFetch(input, init);
+    }
+    const revHeader = res.headers.get('X-LTS-Rev');
+    const roomHeader = res.headers.get('X-LTS-Room');
+    if (res.status === 409) {
+        let error = {};
+        try { error = await res.clone().json(); } catch { /* ignore */ }
+        if (String(error?.error || '').startsWith('lts-')) {
+            const busy = error.error === 'lts-busy';
+            toast('warning', busy
+                ? 'Another tab is busy in this chat, so this change was not saved. The chat has been refreshed.'
+                : 'This chat was changed in another tab, so this change was not saved. The chat has been refreshed.');
+            setTimeout(() => resync(error.error), 50);
+            // Tell SillyTavern the save went through so it does not show the integrity/overwrite dialog.
+            return synthetic(200, { ok: true });
+        }
+    }
+    if (res.ok && revHeader !== null && room && roomHeader === encodeURIComponent(room.local)) {
+        room.rev = Number(revHeader);
+    }
+    if (res.ok && roomHeader) confirmSaved(decodeURIComponent(roomHeader));
+    return res;
+}
+
+export function installFetchWrapper() {
+    if (installed) return;
+    installed = true;
+    originalFetch = window.fetch.bind(window);
+    socket.setOriginalFetch(originalFetch);
+
+    window.fetch = async function liveTabSyncFetch(input, init) {
+        if (!state.active) return originalFetch(input, init);
+        const method = String(init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+        if (method !== 'POST' || input instanceof Request) return originalFetch(input, init);
+        const path = pathOf(input);
+        if (!path) return originalFetch(input, init);
+        try {
+            if (GENERATE_TARGETS.has(path)) return await handleGenerate(path, input, init);
+            if (SAVE_TARGETS.has(path)) return await handleSave(path, input, init);
+        } catch (error) {
+            if (error?.name === 'AbortError') throw error;
+            log.warn('wrapper error; using original fetch', error);
+            return originalFetch(input, init);
+        }
+        const res = await originalFetch(input, init);
+        if (OBSERVED.has(path) && res.ok && state.connected) {
+            observe(path, init, res.clone()).catch(error => log.debug('observe failed', path, error));
+        }
+        return res;
+    };
+}
+
+export { specKey };

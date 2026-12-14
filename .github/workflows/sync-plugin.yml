@@ -1,29 +1,67 @@
-name: Sync plugin to live-tab-sync-plugin
+name: Version, tag and sync plugin
 
 on:
   push:
     branches: [plugin]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 concurrency:
   group: sync-plugin
   cancel-in-progress: false
 
 jobs:
-  sync:
+  release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: plugin
 
-      - name: Push to live-tab-sync-plugin
+      - name: Rename version file, tag and mirror
         env:
           DEPLOY_KEY: ${{ secrets.PLUGIN_DEPLOY_KEY }}
         run: |
+          set -euo pipefail
+          V=$(jq -r .version package.json)
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Bad version: $V"; exit 1; }
+          NEW="plugin-$V.txt"
+          OLD=$(ls plugin-[0-9]*.txt 2>/dev/null | head -n1 || true)
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -z "$OLD" ]; then
+            echo "Plugin version $V" > "$NEW"
+            git add "$NEW"
+          elif [ "$OLD" != "$NEW" ]; then
+            OLDV=${OLD#plugin-}; OLDV=${OLDV%.txt}
+            git mv "$OLD" "$NEW"
+            sed -i "s/${OLDV//./\\.}/$V/g" "$NEW"
+            git add "$NEW"
+          fi
+          if ! git diff --cached --quiet; then
+            git commit -m "Set version file to $V"
+            git push origin HEAD:plugin
+          fi
+
+          TAG="plugin-$V"
+          NEWTAG=false
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git tag -a "$TAG" -m "Plugin $V"
+            git push origin "$TAG"
+            NEWTAG=true
+          fi
+
           mkdir -p ~/.ssh
           echo "$DEPLOY_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan github.com >> ~/.ssh/known_hosts
           git remote add plugin-repo git@github.com:Samrwk99/live-tab-sync-plugin.git
           git push plugin-repo HEAD:main --force
+          if [ "$NEWTAG" = true ]; then
+            git push plugin-repo "refs/tags/$TAG:refs/tags/v$V"
+          fi

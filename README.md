@@ -2,12 +2,12 @@
 
 Keeps every browser tab and device connected to the same SillyTavern server in sync in real time. You can still have different chats open in different tabs.
 
-It has two parts, and **both are required**. They live in two branches of the same repository, **https://github.com/Samrwk99/live-tab-sync**:
+It has two parts, and **both are required**. Each has its own repository; install both from their `main` branch:
 
-| Part | Branch | Goes in |
+| Part | Repository | Goes in |
 |---|---|---|
-| **UI extension** | `main` (the default branch) | `SillyTavern/data/<your-user>/extensions/live-tab-sync/` (just you), or `SillyTavern/public/scripts/extensions/third-party/live-tab-sync/` (all users) |
-| **Server plugin** | `plugin` | `SillyTavern/plugins/live-tab-sync/` |
+| **UI extension** | **https://github.com/Samrwk99/live-tab-sync** | `SillyTavern/data/<your-user>/extensions/live-tab-sync/` (just you), or `SillyTavern/public/scripts/extensions/third-party/live-tab-sync/` (all users) |
+| **Server plugin** | **https://github.com/Samrwk99/live-tab-sync-plugin** | `SillyTavern/plugins/live-tab-sync-plugin/` |
 
 **The plugin and the extension must be the same version.** Each folder has a version file in its root: `plugin-x.y.z.txt` in the plugin folder and `extension-x.y.z.txt` in the extension folder (for example `plugin-1.4.0.txt` and `extension-1.4.0.txt`). Check that the numbers match after installing or updating, and always update both parts together.
 
@@ -25,22 +25,28 @@ In `SillyTavern/config.yaml`, set:
 enableServerPlugins: true
 ```
 
-### 2. Install the server plugin (`plugin` branch)
+### 2. Install the server plugin
 
 SillyTavern's UI can't install server plugins, so this part is always done on the computer running SillyTavern. Pick one:
 
-**With git (recommended).** In a terminal:
+**With SillyTavern's plugin installer (needs git).** In a terminal, in the SillyTavern folder:
+
+```bash
+node plugins.js install https://github.com/Samrwk99/live-tab-sync-plugin
+```
+
+**With git.** In a terminal:
 
 ```bash
 cd SillyTavern/plugins
-git clone -b plugin https://github.com/Samrwk99/live-tab-sync.git live-tab-sync
+git clone https://github.com/Samrwk99/live-tab-sync-plugin.git
 ```
 
-The `-b plugin` part matters: without it you get the `main` branch, which is the extension. For the same reason, SillyTavern's `node plugins.js install <url>` command does **not** work for this plugin.
+**Without git.** Download **https://github.com/Samrwk99/live-tab-sync-plugin/archive/refs/heads/main.zip** (or on GitHub: **Code → Download ZIP**). Unzip it, rename the folder `live-tab-sync-plugin-main` to `live-tab-sync-plugin`, and move it into `SillyTavern/plugins/`.
 
-**Without git.** Download **https://github.com/Samrwk99/live-tab-sync/archive/refs/heads/plugin.zip** (or on GitHub: switch the branch to `plugin`, then **Code → Download ZIP**). Unzip it, rename the folder `live-tab-sync-plugin` to `live-tab-sync`, and move it into `SillyTavern/plugins/`.
+You should end up with `SillyTavern/plugins/live-tab-sync-plugin/index.js` and `SillyTavern/plugins/live-tab-sync-plugin/plugin-x.y.z.txt`. The plugin has no dependencies of its own (it uses packages SillyTavern already ships), so there is no `npm install` step.
 
-Either way you should end up with `SillyTavern/plugins/live-tab-sync/index.js` and `SillyTavern/plugins/live-tab-sync/plugin-x.y.z.txt`. The plugin has no dependencies of its own (it uses packages SillyTavern already ships), so there is no `npm install` step.
+**Install only one copy of the plugin.** If you installed it before under another folder name (for example `plugins/live-tab-sync`), delete that folder. SillyTavern loads only the first copy it finds and refuses the other, so an old copy would keep running instead of the new one.
 
 ### 3. Install the UI extension (`main` branch)
 
@@ -49,7 +55,7 @@ Pick one:
 **From SillyTavern (easiest).**
 1. Open the **Extensions** panel (the stacked-blocks icon at the top).
 2. Click **Install extension**.
-3. Paste `https://github.com/Samrwk99/live-tab-sync` as the URL. Leave the branch empty (or type `main`). Don't enter `plugin` here.
+3. Paste `https://github.com/Samrwk99/live-tab-sync` as the URL. Leave the branch empty (or type `main`).
 4. Choose **Install just for me**, or **Install for all users** if you are an admin and want it for every user.
 
 **With git.** In a terminal (replace `default-user` with your user handle):
@@ -73,9 +79,9 @@ You should end up with `.../extensions/live-tab-sync/manifest.json` and `.../ext
 
 Always update **both parts to the same version**, then restart SillyTavern and reload every tab.
 
-- **Plugin, installed with git:** SillyTavern pulls the latest `plugin` branch by itself every time it starts (this is SillyTavern's `enableServerPluginsAutoUpdate` setting, on by default, and needs git installed). To update by hand, run `git pull` in `SillyTavern/plugins/live-tab-sync`, or `node plugins.js update` in the SillyTavern folder.
+- **Plugin, installed with `plugins.js` or git:** SillyTavern pulls the latest version by itself every time it starts (this is SillyTavern's `enableServerPluginsAutoUpdate` setting, on by default, and needs git installed). To update by hand, run `node plugins.js update` in the SillyTavern folder, or `git pull` in `SillyTavern/plugins/live-tab-sync-plugin`.
 - **Extension, installed from SillyTavern or with git:** open **Extensions → Manage extensions** and click the update button next to Live Tab Sync. Because the plugin updates itself on restart, do this whenever you restart after an update, so the two don't drift apart.
-- **Either part, installed from a ZIP:** download the new ZIP, delete the old folder, and put the new one in its place (renamed to `live-tab-sync` as above).
+- **Either part, installed from a ZIP:** download the new ZIP, delete the old folder, and put the new one in its place (renamed as above: `live-tab-sync` for the extension, `live-tab-sync-plugin` for the plugin).
 
 Afterwards, check that `plugin-x.y.z.txt` and `extension-x.y.z.txt` show the same number.
 
@@ -89,12 +95,12 @@ Live Tab Sync prefers a WebSocket (`/api/plugins/live-tab-sync/ws`). If your pro
 
 ## Uninstall / disable
 
-Delete both `live-tab-sync` folders (`SillyTavern/plugins/live-tab-sync` and the one in your extensions folder) and restart. You can remove the extension from SillyTavern too: **Extensions → Manage extensions → delete** next to Live Tab Sync. The plugin folder always has to be deleted by hand. Nothing else is needed, and you can add both back later the same way.
+Delete both folders (`SillyTavern/plugins/live-tab-sync-plugin` and `live-tab-sync` in your extensions folder) and restart. You can remove the extension from SillyTavern too: **Extensions → Manage extensions → delete** next to Live Tab Sync. The plugin folder always has to be deleted by hand. Nothing else is needed, and you can add both back later the same way.
 
 Tested: with only the extension, only the plugin, neither, and then both added back again, SillyTavern chats, saves and generation all work normally and chat files are unchanged.
 
 - Live Tab Sync never writes its own data into chats, characters, presets or settings files. Every save goes through SillyTavern's normal routes, so files stay vanilla.
-- The plugin keeps a small sidecar folder, `plugins/live-tab-sync/data/`, for replies that finished while no tab was open. It goes away with the plugin folder.
+- The plugin keeps a small sidecar folder, `plugins/live-tab-sync-plugin/data/`, for replies that finished while no tab was open. It goes away with the plugin folder.
 - The only trace left behind is a `liveTabSync` block of extension settings in `settings.json`, which vanilla SillyTavern ignores.
 - Unfinished work (a reply waiting to be saved, a post-processing note) is thrown away if it is more than 24 hours old when the plugin starts, so nothing stale appears after you re-add it later.
 

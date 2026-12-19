@@ -1,4 +1,4 @@
-import { script, st, powerUser } from './st.js';
+import { script, st, powerUser, reasoning as reasoningModule } from './st.js';
 import { state, settings, currentSpec, specKey, log, toast, sleep } from './state.js';
 import * as socket from './socket.js';
 import { emitSpectator, fire } from './api.js';
@@ -16,7 +16,7 @@ export function syncRoom(force = false, fresh = false) {
     const spec = currentSpec();
     const local = specKey(spec);
     if (!force && state.room && state.room.local === local) return;
-    clearLive(false);
+    clearLive(false, 'left');
     if (!spec) {
         if (state.room) socket.send({ t: 'leave' });
         state.room = null;
@@ -94,7 +94,7 @@ socket.on('joined', async (msg) => {
         return;
     }
     if (msg.live && room.busy) {
-        beginLive({ messageId: msg.live.messageId, message: msg.live.message, opId: msg.op.opId });
+        beginLive({ messageId: msg.live.messageId, message: msg.live.message, opId: msg.op.opId, type: msg.live.type });
         applyLiveState({ mes: msg.live.mes, reasoning: msg.live.reasoning });
     }
     if (applyOffline) await applyOfflineEdits();
@@ -125,7 +125,7 @@ socket.on('room.idle', (msg) => {
     if (state.room?.local !== msg.room) return;
     const wasBusy = !!state.room.busy;
     state.room.busy = null;
-    if (state.live) clearLive(true);
+    if (state.live) clearLive(true, 'ended');
     updateBusyUi();
     fire('room-idle', { reason: msg.reason });
     if (wasBusy) emitSpectator('GENERATION_ENDED', st.chat.length);
@@ -138,6 +138,7 @@ socket.on('room.orphaned', (msg) => {
 
 socket.on('room.stopping', (msg) => {
     if (state.room?.local !== msg.room) return;
+    if (state.live && state.live.opId === msg.opId) state.live.stopRequested = true;
     toast('info', 'Stopping…', 'Live Tab Sync', { timeOut: 1500 });
 });
 
@@ -173,15 +174,22 @@ function isNearBottom() {
     return el.scrollHeight - el.scrollTop - el.clientHeight < 120;
 }
 
-export function beginLive({ messageId, message, opId }) {
+export function beginLive({ messageId, message, opId, type = '' }) {
     if (!message) return;
-    if (state.live) clearLive(false);
+    if (state.live) clearLive(false, 'replaced');
     const chat = st.chat;
     const atBottom = isNearBottom();
     const id = Math.min(Number(messageId), chat.length);
     const isNew = id >= chat.length;
     const original = isNew ? null : cloneMessage(chat[id]);
     const copy = cloneMessage(message);
+    if (type !== 'continue' && copy.extra) {
+        // A new reply or swipe: the thinking shown so far (and its time) belongs to the swipe being replaced.
+        delete copy.extra.reasoning;
+        delete copy.extra.reasoning_duration;
+        delete copy.extra.reasoning_type;
+        delete copy.extra.reasoning_display_text;
+    }
     if (isNew) {
         chat.push(copy);
         script.addOneMessage(copy, { scroll: atBottom, forceId: chat.length - 1 });
@@ -189,21 +197,22 @@ export function beginLive({ messageId, message, opId }) {
         chat[id] = copy;
         rerenderOne(id);
     }
-    state.live = { opId, messageId: isNew ? chat.length - 1 : id, isNew, original, pending: null };
+    state.live = { opId, messageId: isNew ? chat.length - 1 : id, isNew, original, pending: null, type: String(type || ''), think: null, endReason: null, stopRequested: false };
     try { script.hideSwipeButtons(); } catch { /* ignore */ }
+    fire('live-begin', { room: state.room?.local ?? null, messageId: state.live.messageId, opId, type: state.live.type });
 }
 
-export function applyLiveState({ mes, reasoning }) {
+export function applyLiveState({ mes, reasoning, think }) {
     const live = state.live;
     if (!live) return;
-    live.pending = { mes, reasoning };
+    live.pending = { mes, reasoning, think };
     if (renderScheduled) return;
     renderScheduled = true;
     requestAnimationFrame(() => {
         renderScheduled = false;
         const current = state.live;
         if (!current || !current.pending) return;
-        const { mes: text, reasoning: thoughts } = current.pending;
+        const { mes: text, reasoning: thoughts, think: reported } = current.pending;
         current.pending = null;
         const message = st.chat[current.messageId];
         if (!message) return;
@@ -212,22 +221,31 @@ export function applyLiveState({ mes, reasoning }) {
         message.extra = message.extra || {};
         if (thoughts) message.extra.reasoning = thoughts;
         if (Array.isArray(message.swipes) && Number.isInteger(message.swipe_id)) message.swipes[message.swipe_id] = message.mes;
+        const think = liveThink(current, reported, message);
+        if (think && (think.state === 'done' || think.state === 'hidden') && Number.isFinite(think.ms)) message.extra.reasoning_duration = think.ms;
+        else if (think?.state === 'thinking') delete message.extra.reasoning_duration;
         try {
             script.updateMessageBlock(current.messageId, message);
         } catch (error) {
             log.debug('updateMessageBlock failed', error);
         }
+        showThinking(current.messageId, message, think);
         if (atBottom) script.scrollChatToBottom({ waitForFrame: true });
+        fire('live-update', { room: state.room?.local ?? null, messageId: current.messageId, opId: current.opId });
         emitSpectator('STREAM_TOKEN_RECEIVED', message.mes);
     });
 }
 
-/** Removes the spectator placeholder, restoring the saved state of the chat. */
-export function clearLive(render = true) {
+/**
+ * Removes the spectator placeholder, restoring the saved state of the chat.
+ * reason: why the preview ends here ('saved' when the saved reply replaces it, 'ended', 'replaced', 'reload', 'left').
+ */
+export function clearLive(render = true, reason = 'ended') {
     const live = state.live;
     if (!live) return;
     state.live = null;
     const chat = st.chat;
+    let restored = false;
     if (live.isNew) {
         if (live.messageId === chat.length - 1) {
             chat.splice(live.messageId, 1);
@@ -235,20 +253,70 @@ export function clearLive(render = true) {
         }
     } else if (live.original && chat[live.messageId]) {
         chat[live.messageId] = live.original;
-        if (render) rerenderOne(live.messageId);
+        if (render) {
+            rerenderOne(live.messageId);
+            restored = true;
+        }
     }
     if (render) refreshSwipes();
+    const how = live.endReason ?? (live.stopRequested ? 'stopped' : null);
+    const finalReason = reason === 'saved' || reason === 'ended' ? (how ?? (reason === 'saved' ? 'finished' : 'ended')) : reason;
+    fire('live-end', { room: state.room?.local ?? null, messageId: live.messageId, opId: live.opId, reason: finalReason, saved: reason === 'saved' });
+    if (restored) fire('message-rendered', { messageIds: [live.messageId], reason: 'restored' });
+}
+
+/**
+ * The thinking status to show for the live reply: what the generating tab reported, or (from an older tab, or
+ * a snapshot taken on joining) a guess: thinking while there is thinking text but no reply text yet.
+ */
+function liveThink(live, reported, message) {
+    if (reported && typeof reported === 'object' && typeof reported.state === 'string') {
+        live.think = { state: reported.state, ms: Number.isFinite(Number(reported.ms)) && reported.ms !== null ? Number(reported.ms) : null, at: Date.now() };
+        return live.think;
+    }
+    if (live.think) return live.think;
+    // SillyTavern shows "..." in a reply that has no text yet.
+    const shown = String(message.mes ?? '').trim();
+    if (live.type !== 'continue' && message.extra?.reasoning && (shown === '' || shown === '...' || shown === '…')) return { state: 'thinking', ms: null, at: Date.now() };
+    return null;
+}
+
+/** Draws the thinking header the way the generating tab shows it, using SillyTavern's own reasoning display. */
+function showThinking(messageId, message, think) {
+    const Handler = reasoningModule?.ReasoningHandler;
+    if (!think || typeof Handler !== 'function') return;
+    if (!['thinking', 'done', 'hidden'].includes(think.state)) return;
+    try {
+        const handler = new Handler();
+        handler.state = think.state;
+        handler.type = message.extra?.reasoning_type ?? null;
+        handler.reasoning = message.extra?.reasoning ?? '';
+        handler.reasoningDisplayText = message.extra?.reasoning_display_text ?? null;
+        if (Number.isFinite(think.ms)) {
+            const end = think.at ?? Date.now();
+            handler.startTime = new Date(end - think.ms);
+            handler.endTime = think.state === 'thinking' ? null : new Date(end);
+        }
+        handler.updateDom(messageId);
+    } catch (error) {
+        log.debug('showing the thinking status failed', error);
+    }
 }
 
 socket.on('stream.begin', (msg) => {
     if (state.room?.local !== msg.room || state.op?.opId === msg.opId) return;
-    beginLive({ messageId: msg.messageId, message: msg.message, opId: msg.opId });
+    beginLive({ messageId: msg.messageId, message: msg.message, opId: msg.opId, type: msg.type });
 });
 
 socket.on('stream.state', (msg) => {
     if (state.room?.local !== msg.room || state.op?.opId === msg.opId) return;
     if (!state.live || state.live.opId !== msg.opId) return;
     applyLiveState(msg);
+});
+
+socket.on('stream.end', (msg) => {
+    if (state.room?.local !== msg.room || !state.live || state.live.opId !== msg.opId) return;
+    state.live.endReason = msg.stopped || state.live.stopRequested ? 'stopped' : 'finished';
 });
 
 // ------------------------------------------------------------------ patches
@@ -300,22 +368,32 @@ async function rerenderChange(start, removed, inserted, oldLength) {
     const atBottom = isNearBottom();
     const chat = st.chat;
     const { first } = displayedRange();
+    let ids = [];
     if (removed === inserted && inserted > 0) {
         for (let i = start; i < start + inserted; i++) {
-            if (i >= first) rerenderOne(i);
+            if (i >= first) {
+                rerenderOne(i);
+                ids.push(i);
+            }
         }
-    } else if (start < first) {
+    } else if (start < first || chat.length - start > 60) {
         await fullReprint();
-    } else if (chat.length - start > 60) {
-        await fullReprint();
+        ids = null;
     } else {
         $('#chat .mes').filter((_, el) => Number(el.getAttribute('mesid')) >= start).remove();
         for (let i = start; i < chat.length; i++) {
             script.addOneMessage(chat[i], { forceId: i, scroll: false, showSwipes: false });
+            ids.push(i);
         }
     }
     refreshSwipes();
     if (atBottom && chat.length >= oldLength) script.scrollChatToBottom({ waitForFrame: true });
+    return ids ?? displayedIds();
+}
+
+/** The ids of the messages currently drawn in the chat. */
+function displayedIds() {
+    return $('#chat .mes').map((_, el) => Number(el.getAttribute('mesid'))).get().filter(Number.isFinite);
 }
 
 socket.on('chat.patch', async (msg) => {
@@ -325,7 +403,7 @@ socket.on('chat.patch', async (msg) => {
         // We own a generation in this room; a patch from elsewhere means our state is stale.
         log.warn('unexpected patch while owning an operation');
     }
-    clearLive(true);
+    clearLive(true, 'saved');
     const editInProgress = beforePatch();
     const chat = st.chat;
     const oldLength = chat.length;
@@ -355,9 +433,10 @@ socket.on('chat.patch', async (msg) => {
     }
 
     let renderFailed = false;
+    let rendered = [];
     if (msg.deleteCount || items.length) {
         try {
-            await rerenderChange(start, msg.deleteCount, items.length, oldLength);
+            rendered = await rerenderChange(start, msg.deleteCount, items.length, oldLength);
         } catch (error) {
             log.warn('showing a change from another tab failed; reloading the chat', error);
             renderFailed = true;
@@ -369,6 +448,7 @@ socket.on('chat.patch', async (msg) => {
         return;
     }
     fire('patch-applied', { start, deleteCount: msg.deleteCount, inserted: items.length, rev: msg.rev });
+    if (rendered.length) fire('message-rendered', { messageIds: rendered, reason: 'change' });
     await emitPatchEvents(start, removedMessages, items);
 });
 
@@ -422,7 +502,7 @@ async function doResync(reason) {
     if (wait > 0) await sleep(wait);
     state.lastResyncAt = Date.now();
     log.debug('resync', reason);
-    clearLive(false);
+    clearLive(false, 'reload');
     const editInProgress = beforePatch();
     for (let i = 0; i < 50 && (st.isSendPress || script.isChatSaving); i++) await sleep(100);
     pendingJoinCheck = true;
@@ -435,6 +515,7 @@ async function doResync(reason) {
     }
     await afterReload(editInProgress);
     syncRoom(true, true);
+    fire('message-rendered', { messageIds: displayedIds(), reason: 'reload' });
 }
 
 // ------------------------------------------------------------------ post-processing

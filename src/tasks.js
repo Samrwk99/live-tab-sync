@@ -98,9 +98,13 @@ async function runTask(msg) {
     if (relay) {
         if (state.room) state.room.busy = state.room.busy ?? { opId: msg.opId, kind: 'generate' };
         if (!state.live && msg.begin?.message) {
-            beginLive({ messageId: msg.begin.messageId, message: msg.begin.message, opId: msg.opId });
+            beginLive({ messageId: msg.begin.messageId, message: msg.begin.message, opId: msg.opId, type: msg.meta?.type ?? '' });
         }
     }
+    // Thinking time: carry on from what the closed tab last reported, if this tab was watching it.
+    const prior = state.live?.opId === msg.opId ? state.live.think : null;
+    let thinkStart = prior && Number.isFinite(prior.ms) ? prior.at - prior.ms : null;
+    let thinkEnd = prior && Number.isFinite(prior.ms) && prior.state !== 'thinking' ? prior.at : null;
 
     const originalFetch = socket.getOriginalFetch();
     const res = await originalFetch(`${PLUGIN_BASE}/stream/${encodeURIComponent(msg.streamId)}`, { headers: script.getRequestHeaders() });
@@ -126,8 +130,12 @@ async function runTask(msg) {
         if (!force && now - lastSent < 60) return;
         lastSent = now;
         const shown = baseMes + text;
-        applyLiveState({ mes: shown, reasoning: parser.reasoning() });
-        socket.send({ t: 'stream.state', opId: msg.opId, seq: ++seq, mes: shown, reasoning: parser.reasoning() });
+        const thoughts = parser.reasoning();
+        if (thoughts && thinkStart === null) thinkStart = now;
+        if (thinkStart !== null && thinkEnd === null && (text.trim() || force)) thinkEnd = now;
+        const think = thinkStart === null ? { state: 'none', ms: null } : { state: thinkEnd === null ? 'thinking' : 'done', ms: Math.max(0, (thinkEnd ?? now) - thinkStart) };
+        applyLiveState({ mes: shown, reasoning: thoughts, think });
+        socket.send({ t: 'stream.state', opId: msg.opId, seq: ++seq, mes: shown, reasoning: thoughts, think });
     };
 
     const handleEvent = (block) => {

@@ -186,6 +186,18 @@ export function detachOp() {
     return op.opId;
 }
 
+/**
+ * Whether the model is thinking, done thinking or not thinking, and for how long so far (milliseconds).
+ * A length of time rather than a clock time, so tabs on devices with different clocks agree.
+ */
+function thinkInfo(handler) {
+    const stateName = String(handler?.state ?? 'none');
+    const start = handler?.startTime instanceof Date ? handler.startTime.getTime() : null;
+    const end = handler?.endTime instanceof Date ? handler.endTime.getTime() : null;
+    const ms = start === null ? null : Math.max(0, (end ?? Date.now()) - start);
+    return { state: stateName, ms };
+}
+
 function tickRelay(final) {
     const op = state.op;
     if (!op) {
@@ -202,6 +214,7 @@ function tickRelay(final) {
         op.sp = sp;
         op.lastMes = null;
         op.lastReasoning = null;
+        op.lastThink = null;
         socket.send({
             t: 'stream.begin',
             opId: op.opId,
@@ -211,14 +224,16 @@ function tickRelay(final) {
         });
     }
     const reasoning = sp.reasoningHandler?.reasoning ?? message.extra?.reasoning ?? '';
-    if (message.mes !== op.lastMes || reasoning !== op.lastReasoning) {
+    const think = thinkInfo(sp.reasoningHandler);
+    if (message.mes !== op.lastMes || reasoning !== op.lastReasoning || think.state !== op.lastThink) {
         op.lastMes = message.mes;
         op.lastReasoning = reasoning;
-        socket.send({ t: 'stream.state', opId: op.opId, seq: ++op.seq, mes: message.mes, reasoning });
+        op.lastThink = think.state;
+        socket.send({ t: 'stream.state', opId: op.opId, seq: ++op.seq, mes: message.mes, reasoning, think });
     }
     if ((sp.isFinished || sp.isStopped || final) && !op.ended) {
         op.ended = true;
-        socket.send({ t: 'stream.end', opId: op.opId });
+        socket.send({ t: 'stream.end', opId: op.opId, stopped: !!sp.isStopped });
     }
     if (!sp.isFinished && !sp.isStopped) op.ended = false;
 }
@@ -296,6 +311,7 @@ socket.onConnect(({ resumed }) => {
             // Anything sent just before the drop may not have arrived; snapshots are full text, so resend them.
             state.op.lastMes = null;
             state.op.lastReasoning = null;
+            state.op.lastThink = null;
             state.op.ended = false;
             startRelay();
         }

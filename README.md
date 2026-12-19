@@ -9,7 +9,7 @@ It has two parts, and **both are required**. Each has its own repository; instal
 | **UI extension** | **https://github.com/Samrwk99/live-tab-sync** | `SillyTavern/data/<your-user>/extensions/live-tab-sync/` (just you), or `SillyTavern/public/scripts/extensions/third-party/live-tab-sync/` (all users) |
 | **Server plugin** | **https://github.com/Samrwk99/live-tab-sync-plugin** | `SillyTavern/plugins/live-tab-sync-plugin/` |
 
-**The plugin and the extension must be the same version.** Each folder has a version file in its root: `plugin-x.y.z.txt` in the plugin folder and `extension-x.y.z.txt` in the extension folder (for example `plugin-1.4.0.txt` and `extension-1.4.0.txt`). Check that the numbers match after installing or updating, and always update both parts together.
+**The first two numbers of the plugin's and the extension's versions must match.** Each folder has a version file in its root: `plugin-x.y.z.txt` in the plugin folder and `extension-x.y.z.txt` in the extension folder. `plugin-1.4.0.txt` with `extension-1.4.2.txt` is fine: the last number only changes for a fix to that one part. `plugin-1.4.0.txt` with `extension-1.5.0.txt` is not: update the other part too. If they don't match, SillyTavern shows a red warning on every page load.
 
 Tested against SillyTavern release **1.19.0**. Requires Node 20+.
 
@@ -71,19 +71,19 @@ You should end up with `.../extensions/live-tab-sync/manifest.json` and `.../ext
 
 ### 4. Check, restart and verify
 
-1. **Check the versions match:** the number in `plugin-x.y.z.txt` must equal the number in `extension-x.y.z.txt`.
+1. **Check the versions match:** the first two numbers in `plugin-x.y.z.txt` and `extension-x.y.z.txt` must be the same (for example 1.4.0 and 1.4.2).
 2. **Restart SillyTavern** (a restart is needed for the plugin) and reload every open tab.
 3. Open **Extensions → Live Tab Sync**. The pill next to the title should say **live**. A small dot in the bottom-left corner shows the status: green = connected, blue = a reply is generating in this chat, amber = offline.
 
 ## Updating
 
-Always update **both parts to the same version**, then restart SillyTavern and reload every tab.
+Keep both parts up to date. When the middle number goes up (for example 1.4 → 1.5), both parts change and must be updated together; a change to the last number only affects one part. After updating, restart SillyTavern and reload every tab.
 
 - **Plugin, installed with `plugins.js` or git:** SillyTavern pulls the latest version by itself every time it starts (this is SillyTavern's `enableServerPluginsAutoUpdate` setting, on by default, and needs git installed). To update by hand, run `node plugins.js update` in the SillyTavern folder, or `git pull` in `SillyTavern/plugins/live-tab-sync-plugin`.
 - **Extension, installed from SillyTavern or with git:** open **Extensions → Manage extensions** and click the update button next to Live Tab Sync. Because the plugin updates itself on restart, do this whenever you restart after an update, so the two don't drift apart.
 - **Either part, installed from a ZIP:** download the new ZIP, delete the old folder, and put the new one in its place (renamed as above: `live-tab-sync` for the extension, `live-tab-sync-plugin` for the plugin).
 
-Afterwards, check that `plugin-x.y.z.txt` and `extension-x.y.z.txt` show the same number.
+Afterwards, check that `plugin-x.y.z.txt` and `extension-x.y.z.txt` have the same first two numbers.
 
 ### Reverse proxies and tunnels
 
@@ -104,7 +104,7 @@ Tested: with only the extension, only the plugin, neither, and then both added b
 - The only trace left behind is a `liveTabSync` block of extension settings in `settings.json`, which vanilla SillyTavern ignores.
 - Unfinished work (a reply waiting to be saved, a post-processing note) is thrown away if it is more than 24 hours old when the plugin starts, so nothing stale appears after you re-add it later.
 
-You can also untick **Enabled** in the extension settings, or disable the extension in the Extensions manager. If the plugin is missing, or is too old or too new for the extension to talk to, the extension shows a one-time notice and SillyTavern runs exactly as normal. Smaller version differences are not detected, so check the version files yourself.
+You can also untick **Enabled** in the extension settings, or disable the extension in the Extensions manager. If the plugin is missing, or is too old or too new for the extension to talk to, the extension shows a one-time notice and SillyTavern runs exactly as normal. If both parts can still talk but their first two version numbers differ (for example plugin 1.5.0 and extension 1.4.2), sync keeps running but every page load shows a red **version mismatch** warning, the extension's status line says which versions differ, and the browser console logs it. The warning also appears without a reload if the plugin changes while a tab is open (for example after a restart pulled a new plugin version).
 
 ---
 
@@ -207,7 +207,8 @@ Tested with chats of 10,000 messages (12 MB) and 30,000 messages (36 MB): both t
 - The regex scripts editor list in another tab updates the next time it's opened. The scripts themselves apply immediately.
 
 ## Changelog
-- **1.4.0:** Lists update in place. The welcome screen's recent chats, the past-chats popup and the character/group list now change instantly when another tab renames, deletes, edits or adds something, or sends a message: names and previews change where they are, deleted entries close the gap, new characters and groups go at the end, and nothing is re-sorted or redrawn. Both folders also have a version file in their root (`plugin-x.y.z.txt` / `extension-x.y.z.txt`); the plugin and extension must be the same version. Before, the character list was redrawn and jumped back to the first page, and the welcome screen didn't update at all.
+- **1.4.1 (extension only; works with plugin 1.4.0):** Version-mismatch warning. Versions now follow one rule: the first two numbers of the plugin and extension must match, and the last number can differ because it changes for a fix to one part only. If the first two numbers differ, every page load shows a red warning, and the extension's status line shows both versions; sync keeps running. The extension's settings now link to its repository.
+- **1.4.0:** Lists update in place. The welcome screen's recent chats, the past-chats popup and the character/group list now change instantly when another tab renames, deletes, edits or adds something, or sends a message: names and previews change where they are, deleted entries close the gap, new characters and groups go at the end, and nothing is re-sorted or redrawn. Both folders also have a version file in their root (`plugin-x.y.z.txt` / `extension-x.y.z.txt`). Before, the character list was redrawn and jumped back to the first page, and the welcome screen didn't update at all.
 - **1.3.7:** Fixes a packaging mistake in the 1.3.4–1.3.6 extension zips: the settings panel file (settings.html) was missing, which stopped the extension from starting, so tabs did not sync at all. The extension zip now contains every file, and a missing or broken settings panel can no longer stop sync from starting.
 - **1.3.6:** If a character was deleted and added back with the same name, changes made to its chats outside a synced tab (other tools, manual edits) were no longer noticed until the server restarted; the chat folder is now watched again.
 - **1.3.5:** Small hardening. Edit-watching also works when a hidden leftover edit box exists in another message; the progress poller stops itself after a fallback to plain generation; malformed generation metadata from a tab can no longer end up in the saved task.

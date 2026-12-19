@@ -2,7 +2,7 @@ import { st } from './st.js';
 
 export const PLUGIN_BASE = '/api/plugins/live-tab-sync';
 export const PROTOCOL = 2;
-export const VERSION = '1.4.0';
+export const VERSION = '1.4.1';
 export const SETTINGS_KEY = 'liveTabSync';
 
 export const DEFAULT_LIVE_KEYS = [
@@ -59,6 +59,7 @@ export const state = {
     active: false,          // wrapper + listeners installed and plugin reachable
     connected: false,       // WebSocket open and welcomed
     tabId: '',
+    versionMismatch: null,
     instance: Math.random().toString(36).slice(2) + Date.now().toString(36),
     epoch: null,
     /** @type {{ spec: any, local: string, rev: number, joined: boolean, busy: any, members: number, tabs: any[] } | null} */

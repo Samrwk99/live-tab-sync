@@ -97,7 +97,10 @@ export function updateStatus() {
         pill.textContent = online ? 'live' : 'offline';
         pill.classList.toggle('lts-online', online);
         pill.classList.toggle('lts-offline', !online);
-        root.querySelector('[data-lts="status-line"]').textContent = `${text} (v${VERSION})`;
+        const mismatch = state.versionMismatch;
+        root.querySelector('[data-lts="status-line"]').textContent = mismatch
+            ? `Version mismatch: plugin ${mismatch.plugin} / extension ${mismatch.extension}. The first two numbers must match. ${text}`
+            : `${text} (v${VERSION})`;
         const tabs = root.querySelector('[data-lts="tabs"]');
         const list = state.room?.tabs ?? [];
         tabs.textContent = list.length

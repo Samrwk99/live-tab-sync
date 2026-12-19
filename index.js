@@ -10,6 +10,7 @@ import { syncRoom, startRoomWatch, installInputGating, resync } from './src/room
 import { renderSettings, updateStatus } from './src/ui.js';
 import './src/entities.js';
 import { installLists, listCaptured } from './src/lists.js';
+import { checkPluginVersion } from './src/version-check.js';
 import { installEditing } from './src/editing.js';
 import './src/tasks.js';
 
@@ -60,6 +61,7 @@ async function boot() {
         updateStatus();
         return;
     }
+    checkPluginVersion(probe.info.version);
 
     installFetchWrapper();
     installOwnerListeners();

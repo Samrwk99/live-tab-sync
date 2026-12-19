@@ -130,6 +130,34 @@ function chatListInfo(lines, filePath) {
     return info;
 }
 
+/**
+ * How long the model thought, the way SillyTavern counts it: from the request until the reply text started.
+ * contentStartByte: where the reply text starts in the stream (null: it thought until the end; missing or
+ * negative: unknown). Uses the
+ * arrival time the plugin recorded for that part of the stream; null if it can't tell.
+ */
+function thinkingDuration(stream, contentStartByte) {
+    // Not sent (an older extension): unknown.
+    if (!stream || !stream.chunkTimes?.length || contentStartByte === undefined) return null;
+    let at;
+    if (contentStartByte === null) {
+        if (stream.truncated) return null;
+        at = stream.chunkTimes[stream.chunkTimes.length - 1];
+    } else {
+        const offset = Number(contentStartByte);
+        if (!Number.isSafeInteger(offset) || offset < 0 || offset >= stream.bytes) return null;
+        let lo = 0;
+        let hi = stream.chunkEnds.length - 1;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (stream.chunkEnds[mid] > offset) hi = mid;
+            else lo = mid + 1;
+        }
+        at = stream.chunkTimes[lo];
+    }
+    return Math.max(0, Math.round(at - stream.createdAt));
+}
+
 /** Updates per-line hashes for a chat change described by diffChat, hashing only the new lines. */
 function spliceHashes(old, lines, diff) {
     const inserted = hashLines(diff.insert);
@@ -1133,6 +1161,9 @@ export class Hub {
             meta,
             chunks: [],
             bytes: 0,
+            /** For each buffered chunk: the byte offset where it ends and when it arrived (for thinking times). */
+            chunkEnds: [],
+            chunkTimes: [],
             truncated: false,
             done: false,
             endReason: null,
@@ -1220,6 +1251,8 @@ export class Hub {
         if (stream.bytes + chunk.length <= STREAM_BUFFER_CAP) {
             stream.chunks.push(chunk);
             stream.bytes += chunk.length;
+            stream.chunkEnds.push(stream.bytes);
+            stream.chunkTimes.push(now());
         } else {
             stream.truncated = true;
         }
@@ -1425,6 +1458,8 @@ export class Hub {
             begin: task.begin,
             relay,
             live: !!(stream && !stream.done),
+            // How long ago the reply was requested, so the tab can time the thinking like SillyTavern does.
+            streamAgeMs: stream ? Math.max(0, now() - stream.createdAt) : null,
         });
         clearTimeout(task.claimTimer);
         task.claimTimer = setTimeout(() => {
@@ -1499,7 +1534,7 @@ export class Hub {
      */
     async handleCommit(req, res) {
         const handle = req.user.profile.handle;
-        const { taskId, mes, reasoning, tabId } = req.body ?? {};
+        const { taskId, mes, reasoning, tabId, contentStartByte, thinkingMs } = req.body ?? {};
         const task = this.tasks.get(String(taskId || ''));
         if (!task || task.handle !== handle) return res.status(404).json({ error: 'lts-no-task' });
         const op = this.ops.get(task.opId);
@@ -1544,7 +1579,19 @@ export class Hub {
             const isContinue = (begin?.type || task.meta?.type) === 'continue';
             message.mes = isContinue ? `${message.mes ?? ''}${text}` : text;
             message.extra = { ...(message.extra || {}) };
-            if (reasoningText) message.extra.reasoning = reasoningText;
+            if (!isContinue) {
+                // A new reply or swipe: thinking (and its time) copied from the swipe being replaced isn't this reply's.
+                delete message.extra.reasoning;
+                delete message.extra.reasoning_duration;
+                delete message.extra.reasoning_type;
+                delete message.extra.reasoning_display_text;
+            }
+            if (reasoningText) {
+                message.extra.reasoning = reasoningText;
+                const duration = thinkingDuration(task.streamId ? this.streams.get(task.streamId) : null, contentStartByte)
+                    ?? (Number.isFinite(Number(thinkingMs)) && Number(thinkingMs) >= 0 && thinkingMs !== null ? Math.round(Number(thinkingMs)) : null);
+                if (duration !== null) message.extra.reasoning_duration = duration;
+            }
             if (Array.isArray(message.swipes) && Number.isInteger(message.swipe_id)) {
                 message.swipes[message.swipe_id] = message.mes;
                 if (Array.isArray(message.swipe_info) && message.swipe_info[message.swipe_id]) {

@@ -122,7 +122,7 @@ You can also untick **Enabled** in the extension settings, or disable the extens
 - Chat metadata syncs with the chat, including the chat's Author's Note.
 
 ### Editing
-- **Soft lock per message.** While you have a message open for editing, other tabs in that chat show it as "being edited in another tab" and disable its edit, delete and swipe buttons. Other messages stay fully usable. The lock is released when you save or cancel, if the tab closes, or if it stays disconnected for more than a few seconds.
+- **"Being edited in another tab".** While you have a message open for editing, other tabs in that chat show a small label on it, "Being edited in another tab", whether or not they're editing themselves. Nothing is blocked: another tab can still edit, delete or swipe that message. **The first save wins.** If someone else saves that message first, your edit box closes and a notice offers your typed text back. When you start editing a message that's already open elsewhere, a short notice tells you so.
 - **Changes elsewhere don't wipe your edit.** If a message above the one you're editing is added or deleted, your edit box stays open with your text. If the message you're editing is **deleted** elsewhere, your edit closes and a notice lets you copy your text. If it is **changed** elsewhere (something that bypassed the lock), your edit closes and a notice lets you put your text back with one click.
 - **Edits made while offline** (or while the connection was dead, or rejected because another tab was busy) are remembered. When the connection is back, the chat is reloaded and your edit is applied again, as long as nobody else changed that message in the meantime. If they did, you get a notice with your text instead, and their version stays.
 - **Reconnecting catches up.** After a drop, a tab compares notes with the server and reloads the chat if it missed anything, even when the number of messages didn't change. A tab that woke from sleep or came back online checks its connection immediately instead of waiting for it to time out.
@@ -156,6 +156,8 @@ You can also untick **Enabled** in the extension settings, or disable the extens
 | **When the tab that started a reply closes** | *Always continue* (default): finish and save the reply. *Stop when no tabs remain in the chat*: stop about 10 s after the last tab in that chat leaves. *Stop when the starting tab leaves*: stop immediately. In every case the partial text is saved. |
 | **Maximum reply duration** | Safety net: replies are stopped after this many minutes. |
 | **Run missed post-processing** | When a reply was finished by another tab, or with no tab open, run the "message received" side effects once (Summarize, TTS, Quick Reply automation, Vectors…). This runs in the tab that saved it, or in the next tab that opens the chat. |
+| **Continue group chains automatically** | Off by default. If the tab that started a group's replies closes before every member has replied, the tab that receives the finished reply lets the remaining members reply by itself. Off: you get a notice with a button instead. |
+| **Close chat in all other tabs** (button) | Asks for confirmation (showing how many other tabs and devices are connected), then sends every other tab and device signed in as you back to the start screen. Replies being generated there finish and are saved in the background; a tab that was editing gets its typed text offered back. This tab and other users aren't affected. |
 | **Events in other tabs** | See below. Default *Minimal* is recommended. |
 | **Live settings keys** | Dotted paths (`extension_settings.…` or `power_user.…`) pushed to other tabs immediately. Add any other setting you want to stay consistent across tabs. |
 | **Status dot / Debug logging** | Cosmetic / troubleshooting. |
@@ -197,11 +199,11 @@ Tested with chats of 10,000 messages (12 MB) and 30,000 messages (36 MB): both t
 - The plugin keeps recently used chats in memory to compare saves. Chats nobody has open are dropped once they exceed about 256 MB in total.
 
 ## Known limitations
-- A browser tab that has been in the background for a while runs its timers slowly. If it is the tab generating, other tabs see the reply update about once a second instead of continuously. Chrome slows hidden tabs further after five minutes, and phones may freeze background tabs completely; the reply itself is unaffected and finishes normally.
-- **Prompt building stays in the browser.** If the starting tab dies mid-reply, the reply is finished and saved by another tab, but that tab only runs the *post*-processing. The rest of a group reply chain isn't continued automatically, because it lived in the closed tab. You get a notice with a button to continue it.
+- **Background tabs:** a hidden tab keeps receiving every update as it happens, and catches up immediately when shown (it reconnects and resyncs if needed). A tab that's generating a reply keeps streaming it smoothly to other tabs even while hidden, because the text is passed on as it arrives from the network, not on a timer. Phones may freeze background tabs completely; the reply itself is unaffected and finishes normally.
+- **Prompt building stays in the browser.** If the starting tab dies mid-reply, the reply is finished and saved by another tab, but that tab only runs the *post*-processing. The rest of a group reply chain isn't continued by default, because it lived in the closed tab: you get a notice with a button to continue it. Turn on **Continue group chains automatically** to have another tab carry on by itself.
 - **Impersonate** locks the chat but its text isn't streamed to other tabs, because it goes into that tab's input box, not the chat.
 - **AI Horde** isn't streamed. Other tabs see the reply when it's saved.
-- **Edit lock is advisory.** It stops the normal buttons. Changes made some other way (a slash command, another extension, a tab without Live Tab Sync) can still land on a message you're editing. Your edit then closes and your text is kept for you to restore.
+- **Editing the same message in two tabs** isn't blocked; the first save wins and the other tab's typed text is offered back (see Editing).
 - **Offline edits** are put back only when nobody else touched that message, and only while the chat is idle (not while another tab is generating).
 - **World Info editor:** two tabs editing the same book at once is last-save-wins. The other tab's editor reloads the book.
 - **Presets changed directly on disk** (not through a tab) need a page reload to appear.
@@ -212,6 +214,11 @@ Tested with chats of 10,000 messages (12 MB) and 30,000 messages (36 MB): both t
 - The regex scripts editor list in another tab updates the next time it's opened. The scripts themselves apply immediately.
 
 ## Changelog
+- **1.4.3 (extension only; works with plugin 1.4.0, which is unchanged):** Editing, group chains, background tabs, and a new button.
+  - **Editing the same message in two tabs** is no longer blocked. The "Being edited in another tab" label stays on the message, but its edit, delete and swipe buttons work. The first save wins: other open edits of that message close and offer their typed text back. Opening an edit on a message that's already open elsewhere shows a short notice.
+  - **New setting, "Continue group chains automatically"** (off by default): if the tab that started a group's replies closes mid-chain, another tab lets the remaining members reply without the button.
+  - **Background tabs:** a hidden tab that's generating keeps streaming smoothly to other tabs. Text is passed on as it arrives instead of on a timer, which browsers slow to once a second in hidden tabs. In a test with slowed timers, other tabs saw 32 updates in 4 seconds instead of 4.
+  - **New button, "Close chat in all other tabs"**, in the extension settings. It asks for confirmation, showing how many other tabs are connected and how many have a chat open. It then sends them all back to the start screen. Replies being generated there finish and are saved in the background, and editing tabs get their typed text offered back.
 - **1.4.2 (extension only; works with plugin 1.4.0, which is unchanged):** Five list inconsistencies fixed.
   - **Pins:** a pinned chat renamed in another tab stays pinned here under its new name. Before, the pin was lost until reload.
   - **Character renames:** tags, extra lorebooks, the character Author's Note, attachments, the gallery folder and the "assistant" choice now move to the new name in every tab. Before, other tabs showed no tags for the renamed character, and a settings save from one of them could put the old names back.

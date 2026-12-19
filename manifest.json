@@ -5,8 +5,8 @@
     "optional": [],
     "js": "index.js",
     "css": "style.css",
-    "author": "Live Tab Sync",
-    "version": "1.4.0",
-    "homePage": "",
+    "author": "Samrwk99",
+    "version": "1.5.2",
+    "homePage": "https://github.com/Samrwk99/live-tab-sync",
     "auto_update": false
 }

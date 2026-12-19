@@ -5,6 +5,7 @@ import { state, settings, specKey, log, toast, sleep } from './state.js';
 import * as socket from './socket.js';
 import { fire } from './api.js';
 import * as lists from './lists.js';
+import { isOwnSettingsPath, mirrorOwnSettings, settingsSaved } from './settings-mirror.js';
 
 const timers = new Map();
 
@@ -146,6 +147,8 @@ export async function observe(path, init, res) {
         case '/api/quick-replies/delete':
             return notify('quickreply', 'deleted', { id: body?.name, payload: { name: body?.name } });
         case '/api/settings/save':
+            settingsSaved(body);
+            mirrorOwnSettings();
             return sendLiveSettings(body);
         case '/api/avatars/upload':
             return notify('persona', 'saved', { id: data?.path ?? null });
@@ -178,6 +181,8 @@ function sendLiveSettings(body) {
     if (!body || typeof body !== 'object') return;
     const values = {};
     for (const key of settings().liveKeys ?? []) {
+        // This extension's own settings are mirrored separately (settings-mirror.js).
+        if (isOwnSettingsPath(key)) continue;
         const value = getPath(body, key);
         if (value !== undefined) values[key] = value;
     }
@@ -191,7 +196,7 @@ socket.on('settings.live', (msg) => {
     const roots = { extension_settings: st.extensionSettings, power_user: powerUser.power_user };
     let changed = false;
     for (const [key, value] of Object.entries(msg.values ?? {})) {
-        if (!(settings().liveKeys ?? []).includes(key)) continue;
+        if (isOwnSettingsPath(key) || !(settings().liveKeys ?? []).includes(key)) continue;
         const [rootName, ...rest] = key.split('.');
         const root = roots[rootName];
         if (!root || !rest.length) continue;

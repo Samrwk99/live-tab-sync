@@ -105,7 +105,22 @@ body.lts-spectating #send_textarea {
     opacity: 0.9;
     pointer-events: none;
 }
-#chat .mes.lts-locked :is(.mes_edit, .mes_edit_delete, .mes_delete, .swipe_left, .swipe_right) {
-    opacity: 0.35;
-    cursor: not-allowed;
+
+
+.lts-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 6px 0 10px;
+}
+.lts-actions .menu_button {
+    width: fit-content;
+}
+
+.lts-settings .lts-field-error {
+    color: var(--warning, #e0a030);
+}
+
+.lts-settings .lts-field-error:empty {
+    display: none;
 }

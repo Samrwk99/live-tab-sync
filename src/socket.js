@@ -1,5 +1,6 @@
 import { headers } from './st.js';
-import { state, PLUGIN_BASE, PROTOCOL, log } from './state.js';
+import { state, PLUGIN_BASE, PROTOCOL, VERSION, log } from './state.js';
+import { checkPluginVersion } from './version-check.js';
 
 const handlers = new Map();
 const pending = new Map();
@@ -99,6 +100,8 @@ function handleMessage(msg) {
         try { sessionStorage.setItem('lts-tab-id', msg.tabId); } catch { /* ignore */ }
         state.epoch = msg.epoch;
         state.connected = true;
+        if (msg.version) checkPluginVersion(String(msg.version));
+        if (Array.isArray(msg.features)) state.features = msg.features.map(String);
         state.transport = conn?.kind ?? 'ws';
         backoff = 1000;
         wsFailures = 0;
@@ -142,7 +145,7 @@ function onClosed(mine, openedOk) {
 }
 
 function helloFields() {
-    return { protocol: PROTOCOL, tabId: state.tabId || tabId(), instance: state.instance, label: tabLabel() };
+    return { protocol: PROTOCOL, version: VERSION, tabId: state.tabId || tabId(), instance: state.instance, label: tabLabel() };
 }
 
 function openWebSocket(ticket) {

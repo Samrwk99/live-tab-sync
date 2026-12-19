@@ -8,8 +8,9 @@ import * as presetManager from '../../../../preset-manager.js';
 import * as textgen from '../../../../textgen-settings.js';
 import * as powerUser from '../../../../power-user.js';
 import EventSourceStream from '../../../../sse-stream.js';
+import * as reasoning from '../../../../reasoning.js';
 
-export { script, extensions, openai, groupChats, worldInfo, presetManager, textgen, powerUser, EventSourceStream };
+export { script, extensions, openai, groupChats, worldInfo, presetManager, textgen, powerUser, EventSourceStream, reasoning };
 
 /** Exports Live Tab Sync cannot work without. */
 const REQUIRED = {

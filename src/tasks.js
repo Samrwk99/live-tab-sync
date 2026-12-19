@@ -77,6 +77,26 @@ function cleanUp(text, meta, inRoom) {
     }
 }
 
+/** Bytes the first `length` characters of a string take in UTF-8. */
+function utf8Length(text, length) {
+    let bytes = 0;
+    for (let i = 0; i < length; i++) {
+        const c = text.charCodeAt(i);
+        if (c < 0x80) bytes += 1;
+        else if (c < 0x800) bytes += 2;
+        else if (c >= 0xd800 && c <= 0xdbff && i + 1 < length) {
+            const next = text.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                bytes += 4;
+                i++;
+            } else {
+                bytes += 3;
+            }
+        } else bytes += 3;
+    }
+    return bytes;
+}
+
 socket.on('task.parse', async (msg) => {
     if (running.has(msg.taskId)) return;
     running.add(msg.taskId);
@@ -98,9 +118,18 @@ async function runTask(msg) {
     if (relay) {
         if (state.room) state.room.busy = state.room.busy ?? { opId: msg.opId, kind: 'generate' };
         if (!state.live && msg.begin?.message) {
-            beginLive({ messageId: msg.begin.messageId, message: msg.begin.message, opId: msg.opId });
+            beginLive({ messageId: msg.begin.messageId, message: msg.begin.message, opId: msg.opId, type: msg.meta?.type ?? '' });
         }
     }
+    // Thinking time, counted like SillyTavern does: from the request until the reply text starts. Carry on from
+    // what the closed tab last reported if this tab was watching it; otherwise start from the request time.
+    const prior = state.live?.opId === msg.opId ? state.live.think : null;
+    const requestedAt = Number.isFinite(Number(msg.streamAgeMs)) && msg.streamAgeMs !== null ? Date.now() - Number(msg.streamAgeMs) : null;
+    let thinkStart = prior && Number.isFinite(prior.ms) ? prior.at - prior.ms : null;
+    let thinkEnd = prior && Number.isFinite(prior.ms) && prior.state !== 'thinking' ? prior.at : null;
+    let reasoningSeen = !!(prior && prior.state !== 'none');
+    /** Where the reply text starts in the stream (bytes), so the plugin can time the thinking exactly. */
+    let contentStartByte = null;
 
     const originalFetch = socket.getOriginalFetch();
     const res = await originalFetch(`${PLUGIN_BASE}/stream/${encodeURIComponent(msg.streamId)}`, { headers: script.getRequestHeaders() });
@@ -113,6 +142,7 @@ async function runTask(msg) {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let consumedBytes = 0;
     let raw = '';
     let text = '';
     let mode = null; // 'sse' | 'json'
@@ -126,11 +156,14 @@ async function runTask(msg) {
         if (!force && now - lastSent < 60) return;
         lastSent = now;
         const shown = baseMes + text;
-        applyLiveState({ mes: shown, reasoning: parser.reasoning() });
-        socket.send({ t: 'stream.state', opId: msg.opId, seq: ++seq, mes: shown, reasoning: parser.reasoning() });
+        const thoughts = parser.reasoning();
+        if (force && reasoningSeen && thinkEnd === null) thinkEnd = now;
+        const think = !reasoningSeen || thinkStart === null ? { state: 'none', ms: null } : { state: thinkEnd === null ? 'thinking' : 'done', ms: Math.max(0, (thinkEnd ?? now) - thinkStart) };
+        applyLiveState({ mes: shown, reasoning: thoughts, think });
+        socket.send({ t: 'stream.state', opId: msg.opId, seq: ++seq, mes: shown, reasoning: thoughts, think });
     };
 
-    const handleEvent = (block) => {
+    const handleEvent = (block, startByte = null) => {
         const data = block.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).replace(/^ /, '')).join('\n');
         if (!data || data === '[DONE]') return;
         let parsed;
@@ -140,10 +173,20 @@ async function runTask(msg) {
             return;
         }
         if (parsed?.error) return;
+        const textBefore = text.length;
         try {
             text += parser.delta(parsed);
         } catch (error) {
             log.debug('delta parse failed', error);
+        }
+        const now = Date.now();
+        if (!reasoningSeen && parser.reasoning()) {
+            reasoningSeen = true;
+            if (thinkStart === null) thinkStart = requestedAt ?? now;
+        }
+        if (text.length > textBefore && contentStartByte === null) {
+            contentStartByte = startByte;
+            if (reasoningSeen && thinkEnd === null) thinkEnd = now;
         }
     };
 
@@ -160,9 +203,15 @@ async function runTask(msg) {
             continue;
         }
         buffer += chunk;
-        const parts = buffer.split(/\r?\n\r?\n/);
-        buffer = parts.pop() ?? '';
-        for (const part of parts) handleEvent(part);
+        for (;;) {
+            const end = /\r?\n\r?\n/.exec(buffer);
+            if (!end) break;
+            const startByte = consumedBytes;
+            consumedBytes += utf8Length(buffer, end.index + end[0].length);
+            const part = buffer.slice(0, end.index);
+            buffer = buffer.slice(end.index + end[0].length);
+            handleEvent(part, startByte);
+        }
         pushLive(false);
     }
     buffer += decoder.decode();
@@ -171,15 +220,24 @@ async function runTask(msg) {
         text = result.mes;
         if (result.reasoning) parser.reasoning = () => result.reasoning;
     } else if (buffer.trim()) {
-        handleEvent(buffer);
+        handleEvent(buffer, consumedBytes);
     }
     pushLive(true);
+    if (reasoningSeen && thinkEnd === null) thinkEnd = Date.now();
 
     const finalText = cleanUp(text, meta, inRoom);
     const commit = await originalFetch(`${PLUGIN_BASE}/commit`, {
         method: 'POST',
         headers: script.getRequestHeaders(),
-        body: JSON.stringify({ taskId: msg.taskId, mes: finalText, reasoning: parser.reasoning(), tabId: state.tabId }),
+        body: JSON.stringify({
+            taskId: msg.taskId,
+            mes: finalText,
+            reasoning: parser.reasoning(),
+            tabId: state.tabId,
+            // -1: not a streamed reply, so no exact timing. null: no reply text (it thought until the end).
+            contentStartByte: mode === 'sse' ? contentStartByte : -1,
+            thinkingMs: mode === 'sse' && reasoningSeen && thinkStart !== null ? Math.max(0, (thinkEnd ?? Date.now()) - thinkStart) : null,
+        }),
     });
     if (!commit.ok) throw new Error(`commit HTTP ${commit.status}`);
     const result = await commit.json();

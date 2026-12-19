@@ -10,8 +10,11 @@ import { syncRoom, startRoomWatch, installInputGating, resync } from './src/room
 import { renderSettings, updateStatus } from './src/ui.js';
 import './src/entities.js';
 import { installLists, listCaptured } from './src/lists.js';
+import { checkPluginVersion } from './src/version-check.js';
+import { installSession } from './src/session.js';
 import { installEditing } from './src/editing.js';
 import './src/tasks.js';
+import { startSettingsMirror } from './src/settings-mirror.js';
 
 async function probePlugin() {
     try {
@@ -60,12 +63,16 @@ async function boot() {
         updateStatus();
         return;
     }
+    checkPluginVersion(probe.info.version);
+    state.features = Array.isArray(probe.info.features) ? probe.info.features.map(String) : [];
 
     installFetchWrapper();
     installOwnerListeners();
     installInputGating();
     installEditing();
     installLists();
+    installSession();
+    startSettingsMirror();
     log.debug('character list captured:', listCaptured());
 
     socket.onConnect(({ epochChanged }) => {

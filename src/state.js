@@ -2,7 +2,7 @@ import { st } from './st.js';
 
 export const PLUGIN_BASE = '/api/plugins/live-tab-sync';
 export const PROTOCOL = 2;
-export const VERSION = '1.4.0';
+export const VERSION = '1.5.2';
 export const SETTINGS_KEY = 'liveTabSync';
 
 export const DEFAULT_LIVE_KEYS = [
@@ -47,11 +47,14 @@ export const DEFAULT_SETTINGS = {
     ownerClosePolicy: 'continue',
     maxMinutes: 10,
     runMissedPostprocess: true,
+    autoContinueGroupChain: false,
     spectatorTier: 'minimal',
     spectatorEvents: {},
     liveKeys: [...DEFAULT_LIVE_KEYS],
     showStatus: true,
     debug: false,
+    /** Chats larger than this many MB are saved incrementally. 0: always; negative: never. */
+    incSaveThresholdMB: 0,
 };
 
 /** Mutable runtime state shared by all modules. */
@@ -59,6 +62,8 @@ export const state = {
     active: false,          // wrapper + listeners installed and plugin reachable
     connected: false,       // WebSocket open and welcomed
     tabId: '',
+    versionMismatch: null,
+    detachedSave: null,     // { until }: skip saves of a reply that carries on without this tab
     instance: Math.random().toString(36).slice(2) + Date.now().toString(36),
     epoch: null,
     /** @type {{ spec: any, local: string, rev: number, joined: boolean, busy: any, members: number, tabs: any[] } | null} */
@@ -69,6 +74,8 @@ export const state = {
     live: null,
     replaying: false,
     lastResyncAt: 0,
+    /** Features the server plugin reported (from /info and the welcome message). */
+    features: [],
 };
 
 export function settings() {

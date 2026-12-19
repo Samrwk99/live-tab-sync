@@ -11,6 +11,7 @@ import {
 } from './constants.js';
 import { log } from './log.js';
 import { diffChat, diffSize } from './diff.js';
+import { hashLineInto, hashLines, runFingerprint } from './fingerprint.js';
 import { captureOrigin, loopbackPost, readBody, copyHeaders } from './loopback.js';
 import { Store } from './store.js';
 import { Watchers } from './watcher.js';
@@ -128,6 +129,20 @@ function chatListInfo(lines, filePath) {
     }
     return info;
 }
+
+/** Updates per-line hashes for a chat change described by diffChat, hashing only the new lines. */
+function spliceHashes(old, lines, diff) {
+    const inserted = hashLines(diff.insert);
+    const at = diff.start + 1;
+    const ha = old.ha.slice(0, at).concat(inserted.ha, old.ha.slice(at + diff.deleteCount));
+    const hb = old.hb.slice(0, at).concat(inserted.hb, old.hb.slice(at + diff.deleteCount));
+    if (diff.header && lines.length) hashLineInto(lines[0], ha, hb, 0);
+    if (ha.length !== lines.length) return null;
+    return { for: lines, ha, hb };
+}
+
+/** What this plugin version supports beyond protocol 2; sent in /info and the welcome message. */
+export const FEATURES = ['ws', 'sse', 'generate-proxy', 'save-proxy', 'orphan-commit', 'watcher', 'inc-save'];
 
 const MAX_TICKETS = 500;
 const MAX_SSE_BACKLOG = 4 * 1024 * 1024;
@@ -489,6 +504,7 @@ export class Hub {
             resumed,
             protocol: PROTOCOL,
             version: VERSION,
+            features: FEATURES,
         });
 
         if (resumed && client.room) {
@@ -590,9 +606,27 @@ export class Hub {
     #ensureCache(room) {
         if (!room.cache) {
             room.cache = readChatLines(room.filePath);
+            this.#fileSize(room, true);
             this.#trimCaches();
         }
         return room.cache;
+    }
+
+    /** Per-line fingerprint hashes of the room's cached lines (memoised per cache array). */
+    #hashesFor(room, cache) {
+        if (room.hashes?.for !== cache) {
+            const { ha, hb } = hashLines(cache);
+            room.hashes = { for: cache, ha, hb };
+        }
+        return room.hashes;
+    }
+
+    /** The chat file's size in bytes as last seen, or null if it can't be read. */
+    #fileSize(room, refresh = false) {
+        if (refresh || room.fileSize === undefined) {
+            try { room.fileSize = fs.statSync(room.filePath).size; } catch { room.fileSize = null; }
+        }
+        return room.fileSize;
     }
 
     /** Approximate size of a room's cached chat in characters (memoised per cache array). */
@@ -678,6 +712,7 @@ export class Hub {
                 rev: room.rev,
                 epoch: this.epoch,
                 count: Math.max(cache.length - 1, 0),
+                size: this.#fileSize(room),
                 op: this.#opInfo(room.op),
                 live: room.op?.live ?? null,
                 members: room.members.size,
@@ -1583,11 +1618,23 @@ export class Hub {
         const target = String(req.get('x-lts-target') || '');
         if (!SAVE_TARGETS.has(target)) return res.status(400).json({ error: 'lts-bad-target' });
         const body = req.body ?? {};
-        if (!Array.isArray(body.chat)) return res.status(400).json({ error: 'The request\'s body.chat is not an array.' });
+        const incremental = body.lts_inc === 1;
+        let meta;
+        if (incremental) {
+            meta = body.meta;
+            const fp = body.fp;
+            if (!meta || typeof meta !== 'object' || Array.isArray(meta) || Object.hasOwn(meta, 'chat') || !Array.isArray(body.ops)
+                || !Array.isArray(fp) || fp.length !== 2 || !Number.isSafeInteger(body.count) || body.count < 0) {
+                return res.status(400).json({ error: 'lts-inc-bad' });
+            }
+        } else {
+            if (!Array.isArray(body.chat)) return res.status(400).json({ error: 'The request\'s body.chat is not an array.' });
+            meta = { ...body, chat: undefined };
+        }
 
         const spec = target === '/api/chats/group/save'
-            ? normalizeSpec({ type: 'g', id: body.id })
-            : normalizeSpec({ type: 'c', avatar: body.avatar_url, file: body.file_name });
+            ? normalizeSpec({ type: 'g', id: meta.id })
+            : normalizeSpec({ type: 'c', avatar: meta.avatar_url, file: meta.file_name });
         if (!spec) return res.status(400).json({ error: 'lts-bad-room' });
 
         const handle = req.user.profile.handle;
@@ -1605,11 +1652,23 @@ export class Hub {
             const tQueued = performance.now();
             const cache = this.#ensureCache(room);
             const tCache = performance.now();
-            const lines = body.chat.map(m => JSON.stringify(m));
-            if (lines.some(line => typeof line !== 'string')) return { status: 400, json: { error: 'lts-bad-chat' } };
+            let lines;
+            let hashes = null;
+            if (incremental) {
+                const built = this.#applyOps(room, cache, body);
+                if (built.error) {
+                    log.debug(`incremental save ${room.local} refused: ${built.error}`);
+                    return { status: 422, json: { error: 'lts-inc-mismatch', reason: built.error } };
+                }
+                lines = built.lines;
+                hashes = built.hashes;
+            } else {
+                lines = body.chat.map(m => JSON.stringify(m));
+                if (lines.some(line => typeof line !== 'string')) return { status: 400, json: { error: 'lts-bad-chat' } };
+            }
             const tLines = performance.now();
             const diff = diffChat(cache, lines);
-            log.debug(`save ${room.local}: ${lines.length} lines, queue ${(tQueued - t0).toFixed(0)}ms, cache ${(tCache - tQueued).toFixed(0)}ms, stringify ${(tLines - tCache).toFixed(0)}ms, diff ${(performance.now() - tLines).toFixed(0)}ms`);
+            log.debug(`save ${room.local}${incremental ? ' (incremental)' : ''}: ${lines.length} lines, queue ${(tQueued - t0).toFixed(0)}ms, cache ${(tCache - tQueued).toFixed(0)}ms, ${incremental ? 'apply' : 'stringify'} ${(tLines - tCache).toFixed(0)}ms, diff ${(performance.now() - tLines).toFixed(0)}ms`);
             if (!diff.noop) {
                 const op = room.op;
                 if (op && (op.owner !== tab || op.orphaned || op.pendingCommit)) {
@@ -1620,19 +1679,65 @@ export class Hub {
                 }
             }
             const tBody = performance.now();
-            const rest = JSON.stringify({ ...body, chat: undefined });
+            const rest = JSON.stringify(meta);
             const forward = (rest === '{}' ? '{' : rest.slice(0, -1) + ',') + `"chat":[${lines.join(',')}]}`;
             const tForward = performance.now();
-            const write = await this.#writeChat(room, lines, origin, target, forward, tab, diff);
+            const write = await this.#writeChat(room, lines, origin, target, forward, tab, diff, hashes);
             log.debug(`save ${room.local}: build body ${(tForward - tBody).toFixed(0)}ms, upstream+broadcast ${(performance.now() - tForward).toFixed(0)}ms`);
             return { status: write.status, text: write.text, headers: write.headers };
         });
 
         res.setHeader('X-LTS-Rev', String(room.rev));
         res.setHeader('X-LTS-Room', encodeURIComponent(room.local));
+        if (room.fileSize !== undefined && room.fileSize !== null) res.setHeader('X-LTS-Size', String(room.fileSize));
         if (result.json) return res.status(result.status).json(result.json);
         if (result.headers?.['content-type']) res.setHeader('Content-Type', result.headers['content-type']);
         return res.status(result.status).send(result.text);
+    }
+
+    /**
+     * Rebuilds a chat from an incremental save: keep runs of cached lines (checked by fingerprint), drop lines,
+     * add new ones. The result must match the tab's fingerprint of the whole chat, or nothing is saved.
+     * @returns {{ lines: string[], hashes: { ha: number[], hb: number[] } } | { error: string }}
+     */
+    #applyOps(room, cache, body) {
+        const { ha, hb } = this.#hashesFor(room, cache);
+        const lines = [];
+        const na = [];
+        const nb = [];
+        let i = 0;
+        for (const op of body.ops) {
+            if (!Array.isArray(op)) return { error: 'bad-op' };
+            const kind = op[0];
+            if (kind === 'k' || kind === 'd') {
+                const n = op[1];
+                if (!Number.isSafeInteger(n) || n < 1 || i + n > cache.length) return { error: `${kind}-range` };
+                if (kind === 'k') {
+                    const [a, b] = runFingerprint(ha, hb, i, i + n);
+                    if (a !== op[2] || b !== op[3]) return { error: 'keep-fingerprint' };
+                    for (let j = i; j < i + n; j++) {
+                        lines.push(cache[j]);
+                        na.push(ha[j]);
+                        nb.push(hb[j]);
+                    }
+                }
+                i += n;
+            } else if (kind === 'a') {
+                for (let j = 1; j < op.length; j++) {
+                    const line = JSON.stringify(op[j]);
+                    if (typeof line !== 'string') return { error: 'bad-line' };
+                    hashLineInto(line, na, nb, lines.length);
+                    lines.push(line);
+                }
+            } else {
+                return { error: 'bad-op' };
+            }
+        }
+        if (i !== cache.length) return { error: 'incomplete' };
+        if (lines.length !== body.count) return { error: 'count' };
+        const [fa, fb] = runFingerprint(na, nb, 0, lines.length);
+        if (fa !== body.fp[0] || fb !== body.fp[1]) return { error: 'final-fingerprint' };
+        return { lines, hashes: { ha: na, hb: nb } };
     }
 
     /**
@@ -1656,7 +1761,7 @@ export class Hub {
      * Forwards a chat save to the core route and, on success, broadcasts the change.
      * Must run inside the room queue.
      */
-    async #writeChat(room, lines, origin, target, body, originClient, precomputedDiff = null) {
+    async #writeChat(room, lines, origin, target, body, originClient, precomputedDiff = null, hashes = null) {
         if (this.#loopbackIsBlocked()) {
             return { status: 503, text: JSON.stringify({ error: 'lts-loopback-blocked' }), headers: { 'content-type': 'application/json' } };
         }
@@ -1675,8 +1780,11 @@ export class Hub {
             return { status: 503, text: JSON.stringify({ error: 'lts-loopback-blocked' }), headers: { 'content-type': 'application/json' } };
         }
         if (status >= 200 && status < 300) {
+            const old = room.hashes?.for === room.cache ? room.hashes : null;
+            room.hashes = hashes ? { for: lines, ...hashes } : old ? spliceHashes(old, lines, diff) : null;
             room.cache = lines;
             room.ownFileKey = fileKey(room.filePath);
+            this.#fileSize(room, true);
             if (!diff.noop) {
                 room.rev++;
                 this.#recordRev(room, originClient?.tabId ?? null);
@@ -1707,6 +1815,7 @@ export class Hub {
             start: diff.start,
             deleteCount: diff.deleteCount,
             items: diff.insert,
+            size: room.fileSize ?? null,
         }, originClient);
         this.#adjustLocks(room, diff);
     }
@@ -1735,6 +1844,7 @@ export class Hub {
             if (cache && cache.length === fresh.length && cache.every((line, i) => line === fresh[i])) return; // our own write
             room.cache = fresh;
             room.ownFileKey = fileKey(room.filePath);
+            this.#fileSize(room, true);
             room.rev++;
             this.#recordRev(room, null);
             log.debug(`external change detected for ${room.local}`);

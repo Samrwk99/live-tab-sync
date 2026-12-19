@@ -1,6 +1,6 @@
 export const PLUGIN_ID = 'live-tab-sync';
 export const PROTOCOL = 2;
-export const VERSION = '1.4.0';
+export const VERSION = '1.5.0';
 export const BASE_PATH = `/api/plugins/${PLUGIN_ID}`;
 export const WS_PATH = `${BASE_PATH}/ws`;
 

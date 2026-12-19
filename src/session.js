@@ -69,9 +69,10 @@ async function closeOwnChat() {
 
     // A reply this tab is generating carries on without it: stop listening locally (without telling the
     // plugin to stop) and don't save the half-finished text; the plugin finishes and saves the whole reply.
+    const chatFile = String(script.getCurrentChatId());
     const detached = detachOp();
     if (detached) {
-        state.detachedSave = { until: Date.now() + 10_000 };
+        state.detachedSave = { file: chatFile, until: Date.now() + 10_000 };
         try { script.stopGeneration(); } catch { /* ignore */ }
     } else if (st.isSendPress) {
         // Watching another tab's reply: nothing runs here, but SillyTavern still shows it as busy.
@@ -84,7 +85,8 @@ async function closeOwnChat() {
     } catch (error) {
         log.warn('closeCurrentChat failed', error);
     }
-    setTimeout(() => { state.detachedSave = null; }, 3000);
+    // Saves SillyTavern makes while stopping and closing are done; keep a short margin for a late one.
+    if (detached) setTimeout(() => { if (state.detachedSave?.file === chatFile) state.detachedSave = null; }, 1500);
     const why = detached
         ? 'Your chat was closed from another tab. The reply it was generating continues and will be saved.'
         : 'Your chat was closed from another tab.';

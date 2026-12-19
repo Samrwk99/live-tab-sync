@@ -107,11 +107,25 @@ async function proxyBroken(res) {
     return false;
 }
 
+/** The chat file a save request is for (without .jsonl), or null if it can't be read. */
+function saveTargetFile(path, init) {
+    try {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        if (!body) return null;
+        const name = path.includes('/group/') ? body.id : body.file_name;
+        return name === undefined || name === null ? null : String(name).replace(/\.jsonl$/, '');
+    } catch {
+        return null;
+    }
+}
+
 async function handleSave(path, input, init) {
     // The chat was closed from another tab while this tab was generating: SillyTavern saves the half-finished
     // reply as it stops, but the plugin is finishing and saving the whole reply, so that save is skipped.
-    if (state.detachedSave && Date.now() < state.detachedSave.until) {
-        log.debug('skipped saving a reply that continues without this tab');
+    // Only saves of that one chat are skipped, and only while it is being closed.
+    const skip = state.detachedSave;
+    if (skip && Date.now() < skip.until && saveTargetFile(path, init) === skip.file) {
+        log.debug('skipped saving a reply that continues without this tab', skip.file);
         return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
     if (!state.connected) return originalFetch(input, init);

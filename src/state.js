@@ -2,7 +2,7 @@ import { st } from './st.js';
 
 export const PLUGIN_BASE = '/api/plugins/live-tab-sync';
 export const PROTOCOL = 2;
-export const VERSION = '1.4.2';
+export const VERSION = '1.4.3';
 export const SETTINGS_KEY = 'liveTabSync';
 
 export const DEFAULT_LIVE_KEYS = [
@@ -47,6 +47,7 @@ export const DEFAULT_SETTINGS = {
     ownerClosePolicy: 'continue',
     maxMinutes: 10,
     runMissedPostprocess: true,
+    autoContinueGroupChain: false,
     spectatorTier: 'minimal',
     spectatorEvents: {},
     liveKeys: [...DEFAULT_LIVE_KEYS],
@@ -60,6 +61,7 @@ export const state = {
     connected: false,       // WebSocket open and welcomed
     tabId: '',
     versionMismatch: null,
+    detachedSave: null,     // { until }: skip saves of a reply that carries on without this tab
     instance: Math.random().toString(36).slice(2) + Date.now().toString(36),
     epoch: null,
     /** @type {{ spec: any, local: string, rev: number, joined: boolean, busy: any, members: number, tabs: any[] } | null} */

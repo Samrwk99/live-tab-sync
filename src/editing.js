@@ -1,11 +1,11 @@
-// Message editing across tabs: a soft lock per message, conflict handling that only closes the affected
-// edit (keeping the typed text), and edits made while offline that are applied again after reconnecting.
+// Message editing across tabs: a message being edited in a tab shows "Being edited in another tab" everywhere
+// else, but never blocks anyone. The first save wins: other open edits of that message close, and each of
+// those tabs gets its typed text back on request. Edits made while offline are applied again after reconnecting.
 import { script, st } from './st.js';
 import { state, log, toast, sleep } from './state.js';
 import * as socket from './socket.js';
 
 const POLL_MS = 300;
-const LOCKED_BUTTONS = '.mes_edit, .mes_edit_delete, .mes_delete, .swipe_left, .swipe_right';
 
 /** The message being edited in this tab, as last seen: { id, base } (base = text when the edit began). */
 let current = null;
@@ -77,7 +77,7 @@ function noticeRestore(id, text, why) {
     });
 }
 
-function noticeCopy(text, why) {
+export function noticeCopy(text, why) {
     toast('warning', `${why} Click here to copy your unsaved text.`, 'Live Tab Sync', {
         timeOut: 0, extendedTimeOut: 0, closeButton: true, preventDuplicates: false,
         onclick: () => copyText(text),
@@ -177,13 +177,16 @@ function applyLockMarks() {
 async function tryLock(id) {
     if (!state.connected || !state.room?.joined) return; // offline: edit freely, handled on reconnect
     const reply = await socket.request({ t: 'edit.lock', mesId: id }, 2500);
-    if (reply && reply.ok === false && reply.reason === 'held') {
-        closeEdit(id);
-        current = null;
+    if (reply && reply.ok === false && reply.reason === 'held' && current?.id === id && !warnedHeld.has(id)) {
+        // Not blocked: both tabs may edit; whoever saves first sets the message and the other edit closes.
+        warnedHeld.add(id);
         const who = reply.by?.label ? ` (${reply.by.label})` : '';
-        toast('warning', `That message is being edited in another tab${who}.`);
+        toast('info', `This message is also being edited in another tab${who}. The first save wins; if the other tab saves first, this edit closes and your text is offered back.`, 'Live Tab Sync', { timeOut: 7000 });
     }
 }
+
+/** Messages we already warned about for the edit currently open (so reconnects don't repeat it). */
+const warnedHeld = new Set();
 
 async function tick() {
     // Safety net: if whatever was handling a change never finished, don't leave editing locks dead.
@@ -198,6 +201,7 @@ async function tick() {
                 socket.send({ t: 'edit.unlock', mesId: current.id });
                 bases.delete(current.id); // the edit ended, so its starting text no longer applies
             }
+            warnedHeld.clear();
             if (id !== null) {
                 current = { id, base: String(st.chat[id]?.mes ?? '') };
                 bases.set(id, current.base);
@@ -217,6 +221,8 @@ async function tick() {
 socket.on('edit.locks', (msg) => {
     if (state.room?.local !== msg.room) return;
     state.locks = msg.locks ?? [];
+    // The other tab stopped editing the message we're still editing: take the mark over, so others see it.
+    if (current && !state.locks.some(l => l.mesId === current.id)) tryLock(current.id);
     applyLockMarks();
 });
 
@@ -232,15 +238,6 @@ socket.onDisconnect(() => {
     state.locks = [];
     applyLockMarks();
 });
-
-// Other tabs' locked messages can't be edited, deleted or swiped from here.
-document.addEventListener('click', (event) => {
-    const button = event.target?.closest?.(LOCKED_BUTTONS);
-    if (!button || !button.closest('.mes.lts-locked')) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    toast('info', 'That message is being edited in another tab.');
-}, true);
 
 // ------------------------------------------------------------------ edits made while offline
 

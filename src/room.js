@@ -449,8 +449,40 @@ function offerGroupContinue() {
     });
 }
 
+/**
+ * With "Continue group chains automatically" on: once the chat is idle again, let the remaining members reply
+ * in this tab (the one the server gave the finished reply to), as if the starting tab had carried on.
+ */
+async function continueGroupChain(roomLocal) {
+    for (let i = 0; i < 100; i++) {
+        if (state.room?.local !== roomLocal || !st.selectedGroup) return;
+        if (!state.room?.busy && !st.isSendPress) break;
+        await sleep(100);
+    }
+    if (state.room?.local !== roomLocal || state.room?.busy || st.isSendPress) {
+        offerGroupContinue();
+        return;
+    }
+    log.info('continuing the group chain automatically');
+    toast('info', 'Continuing the group reply in this tab (the tab that started it closed).', 'Live Tab Sync', { timeOut: 5000 });
+    try {
+        script.Generate('normal');
+    } catch (error) {
+        log.warn('could not continue the group chain', error);
+    }
+}
+
 export async function runPostprocess(messageId, roomLocal, options = {}) {
-    if (options.groupChain && st.selectedGroup) offerGroupContinue();
+    const groupChain = !!(options.groupChain && st.selectedGroup);
+    if (groupChain && !settings().autoContinueGroupChain) offerGroupContinue();
+    try {
+        await postprocess(messageId, roomLocal);
+    } finally {
+        if (groupChain && settings().autoContinueGroupChain) continueGroupChain(roomLocal);
+    }
+}
+
+async function postprocess(messageId, roomLocal) {
     if (!settings().runMissedPostprocess) {
         socket.send({ t: 'postprocess.done', room: roomLocal });
         return;

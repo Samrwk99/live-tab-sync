@@ -8,6 +8,13 @@
         <div class="inline-drawer-content">
             <div class="lts-status-line" data-lts="status-line">Not connected.</div>
             <div class="lts-tabs" data-lts="tabs"></div>
+            <div class="lts-actions">
+                <div class="menu_button menu_button_icon" data-lts="close-others" title="Close the open chat in all your other tabs and devices on this server. They go back to the start screen. Replies being generated there finish and are saved in the background.">
+                    <i class="fa-solid fa-xmark"></i>
+                    <span>Close chat in all other tabs</span>
+                </div>
+                <small>Sends every other tab and device signed in as you back to the start screen. Replies still being generated there finish and are saved in the background. This tab and other users are not affected.</small>
+            </div>
 
             <label class="checkbox_label">
                 <input type="checkbox" data-lts-setting="enabled">
@@ -27,6 +34,10 @@
             <label class="checkbox_label">
                 <input type="checkbox" data-lts-setting="runMissedPostprocess">
                 <span>Run missed post-processing (Summarize, TTS, Quick Reply automation…) once when a reply finished without its tab</span>
+            </label>
+            <label class="checkbox_label">
+                <input type="checkbox" data-lts-setting="autoContinueGroupChain">
+                <span>Continue group chains automatically: if the tab that started a group's replies closes before every member has replied, another tab lets the rest reply without asking (off: you get a notice with a button instead)</span>
             </label>
 
             <h4>Events in other tabs (spectators)</h4>

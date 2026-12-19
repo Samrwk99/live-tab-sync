@@ -71,7 +71,7 @@ async function handleGenerate(path, input, init) {
 
     const signal = init?.signal;
     if (signal) {
-        signal.addEventListener('abort', () => socket.send({ t: 'stop', opId: op.opId }), { once: true });
+        signal.addEventListener('abort', () => { if (!op.detached) socket.send({ t: 'stop', opId: op.opId }); }, { once: true });
     }
     const routed = withHeaders(init, {
         'X-LTS-Target': path,
@@ -108,6 +108,12 @@ async function proxyBroken(res) {
 }
 
 async function handleSave(path, input, init) {
+    // The chat was closed from another tab while this tab was generating: SillyTavern saves the half-finished
+    // reply as it stops, but the plugin is finishing and saving the whole reply, so that save is skipped.
+    if (state.detachedSave && Date.now() < state.detachedSave.until) {
+        log.debug('skipped saving a reply that continues without this tab');
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
     if (!state.connected) return originalFetch(input, init);
     const room = state.room;
     const routed = withHeaders(init, {

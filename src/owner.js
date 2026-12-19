@@ -6,6 +6,9 @@ import { resync, updateBusyUi } from './room.js';
 
 const MAIN_TYPES = new Set(['normal', 'swipe', 'regenerate', 'continue', 'impersonate', 'group', 'first_message', '']);
 let relayTimer = null;
+let relayTrail = null;
+let lastRelayAt = 0;
+const RELAY_GAP_MS = 40;
 let doneTimer = null;
 let denied = null;
 
@@ -128,6 +131,61 @@ function startRelay() {
     relayTimer = setInterval(() => tickRelay(false), 60);
 }
 
+/**
+ * Called on every streamed token. Browsers slow timers in background tabs (to once a second or less), so the
+ * interval above alone made other tabs lag while the generating tab was hidden. New text arriving from the
+ * network isn't slowed, and neither are message-channel tasks: the relay is queued as one, so it runs right
+ * after SillyTavern has put the new text into the message. At most one send per RELAY_GAP_MS.
+ */
+const relayChannel = typeof MessageChannel !== 'undefined' ? new MessageChannel() : null;
+let relayQueued = false;
+if (relayChannel) {
+    relayChannel.port1.onmessage = () => {
+        relayQueued = false;
+        lastRelayAt = performance.now();
+        tickRelay(false);
+    };
+}
+
+function relayOnToken() {
+    if (!state.op) return;
+    const now = performance.now();
+    if (now - lastRelayAt >= RELAY_GAP_MS && !relayQueued && relayChannel) {
+        relayQueued = true;
+        relayChannel.port2.postMessage(0);
+        return;
+    }
+    // Text that arrives within the gap is sent by the next token or, at the latest, by the interval.
+    if (!relayTrail) {
+        relayTrail = setTimeout(() => {
+            relayTrail = null;
+            lastRelayAt = performance.now();
+            tickRelay(false);
+        }, RELAY_GAP_MS);
+    }
+}
+
+/**
+ * Lets the reply this tab is generating carry on without this tab: the plugin finishes and saves it
+ * (another tab or a background task parses it). Used when the chat is closed from another tab.
+ * Returns the operation id, or null if this tab wasn't generating.
+ */
+export function detachOp() {
+    const op = state.op;
+    if (!op) return null;
+    op.detached = true;
+    clearInterval(relayTimer);
+    clearInterval(doneTimer);
+    clearTimeout(relayTrail);
+    relayTimer = null;
+    doneTimer = null;
+    relayTrail = null;
+    state.op = null;
+    log.info('reply continues without this tab', op.opId);
+    fire('role-changed', 'idle');
+    return op.opId;
+}
+
 function tickRelay(final) {
     const op = state.op;
     if (!op) {
@@ -201,6 +259,8 @@ export function installOwnerListeners() {
     es.on(ev.GENERATION_STOPPED, () => {
         if (state.op) socket.send({ t: 'stop', opId: state.op.opId });
     });
+
+    es.on(ev.STREAM_TOKEN_RECEIVED, relayOnToken);
 }
 
 export async function recoverFromDenial() {

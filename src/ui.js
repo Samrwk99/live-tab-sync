@@ -27,6 +27,12 @@ export async function renderSettings() {
 }
 
 function bindSettings() {
+    root.querySelector('[data-lts="close-others"]')?.addEventListener('click', () => {
+        // Loaded on use: session.js depends on modules that import this one.
+        import('./session.js')
+            .then(m => m.closeChatsInOtherTabs())
+            .catch(error => log.warn('close chats in other tabs failed', error));
+    });
     const s = settings();
     for (const el of root.querySelectorAll('[data-lts-setting]')) {
         const key = el.getAttribute('data-lts-setting');

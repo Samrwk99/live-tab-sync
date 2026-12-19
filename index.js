@@ -11,6 +11,7 @@ import { renderSettings, updateStatus } from './src/ui.js';
 import './src/entities.js';
 import { installLists, listCaptured } from './src/lists.js';
 import { checkPluginVersion } from './src/version-check.js';
+import { installSession } from './src/session.js';
 import { installEditing } from './src/editing.js';
 import './src/tasks.js';
 
@@ -68,6 +69,7 @@ async function boot() {
     installInputGating();
     installEditing();
     installLists();
+    installSession();
     log.debug('character list captured:', listCaptured());
 
     socket.onConnect(({ epochChanged }) => {

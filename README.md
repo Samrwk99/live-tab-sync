@@ -187,8 +187,24 @@ STLiveSync.getRole();      // 'owner' | 'spectator' | 'idle'
 STLiveSync.isReplaying();  // true while Live Tab Sync is emitting/rendering for another tab
 STLiveSync.getRoom();      // { key, rev, busy, opKind, members } | null
 STLiveSync.on('room-busy' | 'room-idle' | 'role-changed' | 'patch-applied' | 'kicked' | 'presence', fn);
+
+// 1.5.1: notices in tabs watching another tab's reply (Live Tab Sync's own, not SillyTavern events,
+// so nothing like TTS or summaries is set off by them). Each on() returns a function that stops listening.
+STLiveSync.on('live-begin', ({ room, messageId, opId, type }) => {});   // another tab's reply starts showing here
+STLiveSync.on('live-update', ({ room, messageId, opId }) => {});        // after each redraw of it (at most once per frame)
+STLiveSync.on('live-end', ({ room, messageId, opId, reason, saved }) => {});
+//   reason: 'finished' | 'stopped' | 'ended' (the generating tab closed or failed) | 'replaced' | 'reload' | 'left'
+//   saved: true when the saved reply has just replaced the preview
+STLiveSync.on('message-rendered', ({ messageIds, reason }) => {});      // messages redrawn here: 'change' | 'reload' | 'restored'
+
+// 1.5.1: send data to your own other tabs and devices (never this tab, never other users).
+STLiveSync.broadcast('my-extension', { any: 'JSON' });                    // to tabs with this chat open
+STLiveSync.broadcast('my-extension', data, { scope: 'user' });           // to all your tabs
+const stop = STLiveSync.onMessage('my-extension', (data, { fromTab, room, scope }) => {});
 ```
 Per-extension registration is the recommended route: it opts in one extension without affecting any other.
+
+Messages are live only: a tab that's closed or offline when one is sent doesn't get it later. `broadcast` returns `false` when the tab isn't connected (or, for the chat scope, has no chat open). The channel name is 1 to 64 characters and the data must be plain JSON of up to 256 KB; anything else throws. Use the `message-rendered` and `live-*` notices to redraw your own additions to messages in watching tabs: SillyTavern's render events are held back there by default.
 
 ---
 
@@ -233,6 +249,10 @@ Newest first. Each plugin release is followed by the extension releases made whi
 
 ### 1.5
 **Plugin 1.5.0**: Incremental chat saves. A save can now carry only the changes (keep / drop / add lines). The plugin rebuilds the chat from its own copy, checks the fingerprint of every kept run and of the finished chat, runs the same busy and out-of-date checks as a full save, and forwards the full chat to SillyTavern's own save route, so backups and the integrity check are unchanged. If anything doesn't match it saves nothing and answers with a specific code, and the tab sends the full chat. The chat file's size is now reported to tabs (on joining a chat, after each save, and with each change) for the size threshold. The feature is announced in `/info` and on connect (`inc-save`), so a 1.5 extension with an older plugin just sends full saves.
+- **Extension 1.5.1**: Thinking in other tabs, and tools for extensions.
+  - **Fixed:** a tab watching another tab's reply showed "Thought for some time" (or the previous swipe's time, after a reroll) while the model was still thinking. It now shows "Thinking…" exactly while the generating tab does, then the same "Thought for …" time. This also holds for a tab that opens the chat mid-reply and when the generating tab closes and another tab finishes the reply.
+  - **New for extension authors:** `STLiveSync.broadcast()` / `onMessage()` to send data to the same user's other tabs (this chat or all tabs), and the `live-begin`, `live-update`, `live-end` and `message-rendered` notices in watching tabs. Nothing changes until an extension uses them. See "For extension authors".
+  - Works with plugin 1.5.0 (unchanged). Tabs on 1.5.0 ignore the new messages.
 - **Extension 1.5.0**: Incremental chat saves.
   - **New:** saves send only what changed. The tab keeps a copy of the chat as the server has it, built from the chat SillyTavern downloads when it opens or reloads it, and kept up to date from its own saves and other tabs' changes. Each save is compared with the copy from both ends using plain text comparison; only changed messages are read. The result is exactly what a full save writes. A 36 MB chat on a 10 Mbit/s upload now saves in about 1.3 s instead of 35 s.
   - **Falls back to a full save** when: the threshold is negative or the chat isn't larger than it; the plugin doesn't support it; there's no copy yet; any check fails; the change is more than half the chat; a compressed request can't be read; or any error occurs.

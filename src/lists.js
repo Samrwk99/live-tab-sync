@@ -2,7 +2,7 @@
 // the welcome screen's recent chats, the past-chats popup, and the character/group list.
 // Rule: an entry is changed where it is, removed where it is, or (for a new character or group) added at the end.
 // A list is never re-sorted and never re-rendered as a whole.
-import { script, st, groupChats, powerUser } from './st.js';
+import { script, st, groupChats, powerUser, worldInfo } from './st.js';
 import { log } from './state.js';
 
 // ------------------------------------------------------------------ SillyTavern modules (optional; loaded once)
@@ -394,10 +394,47 @@ export function chatActivity(spec, info, deleted) {
     });
 }
 
+/**
+ * A pinned chat that was renamed elsewhere stays pinned here under its new name. SillyTavern keeps pins per tab and
+ * moves them when a chat is renamed in that tab; this runs SillyTavern's own pin handler for the rename.
+ */
+function movePin(spec, newSpec) {
+    let data;
+    if (spec.type === 'g') {
+        const group = st.groups.find(g => (g.chats ?? []).map(String).includes(String(spec.id)));
+        if (!group) return;
+        data = { avatarId: undefined, groupId: group.id, oldFileName: `${spec.id}.jsonl`, newFileName: `${newSpec.id}.jsonl` };
+    } else {
+        data = { avatarId: spec.avatar, groupId: undefined, oldFileName: `${spec.file}.jsonl`, newFileName: `${newSpec.file}.jsonl` };
+    }
+    try {
+        const listeners = script.eventSource?.events?.[script.event_types?.CHAT_RENAMED];
+        const pinHandler = Array.isArray(listeners) ? listeners.find(fn => String(fn).includes('PinnedChatsManager')) : null;
+        if (pinHandler) {
+            pinHandler(data);
+            return;
+        }
+        // Older/newer SillyTavern without that handler: move it in storage (shows after the next reload).
+        const raw = mods?.accountStorage?.getItem?.('pinnedChats');
+        if (!raw) return;
+        const pins = JSON.parse(raw);
+        const keyOf = (c) => `${c.group ? 'group_' + c.group : ''}${c.avatar ? 'char_' + c.avatar : ''}_${c.file_name}`;
+        const oldKey = keyOf({ group: data.groupId, avatar: data.avatarId, file_name: data.oldFileName });
+        if (!pins[oldKey]) return;
+        const moved = { group: data.groupId, avatar: data.avatarId, file_name: data.newFileName };
+        delete pins[oldKey];
+        pins[keyOf(moved)] = moved;
+        mods.accountStorage.setItem('pinnedChats', JSON.stringify(pins));
+    } catch (error) {
+        log.debug('moving the pin failed', error);
+    }
+}
+
 export function chatRenamed(spec, newSpec) {
     if (!spec || !newSpec) return;
     queue('chat-renamed', async () => {
         await loadListModules();
+        movePin(spec, newSpec);
         const newFile = pastChatFile(newSpec);
         for (const el of recentItems()) if (recentMatches(el, spec)) renameRecent(el, newFile);
         for (const wrapper of pastChatBlocks(spec)) {
@@ -442,23 +479,68 @@ function removeChatEverywhere(spec) {
     for (const wrapper of pastChatBlocks(spec)) wrapper.remove();
 }
 
-// ------------------------------------------------------------------ character / group list
+// ------------------------------------------------------------------ paged character lists
+// SillyTavern draws three paged lists of characters: the main character/group list and, in the group editor,
+// the group's members and the characters that can be added. Each is captured when SillyTavern draws it,
+// so entries can be changed, removed (the next one moves up) and added (at the end) without a redraw.
 
-const LIST = '#rm_print_characters_block';
-const PAGER = '#rm_print_characters_pagination';
+const jq = (x) => globalThis.jQuery(x);
 
-/** The entity array the visible list pages through, captured when SillyTavern last drew the list. */
-let listEntities = null;
+const MAIN = '#rm_print_characters_block';
 
-/** Captures the list SillyTavern pages through, so in-place changes also hold when the page is turned. */
+function memberBlockByAvatar(listSelector, avatar) {
+    return html(`${listSelector} > .group_member`).find(el => jq(el).data('id') === avatar) ?? null;
+}
+
+/** @type {Record<string, {pager: string, list: string, blocks: () => Element[], charBlock: (id: number, avatar: string) => Element|null, build: (entity: any) => Element|null, fill: Function, filter: () => any}>} */
+const PAGED = {
+    main: {
+        pager: '#rm_print_characters_pagination',
+        list: MAIN,
+        blocks: () => html(`${MAIN} > .character_select, ${MAIN} > .group_select, ${MAIN} > .bogus_folder_select`),
+        charBlock: (id) => document.querySelector(`${MAIN} .character_select[data-chid="${id}"]`),
+        build: (entity) => {
+            if (entity.type === 'character') return newCharacterBlock(entity.item, entity.id)[0];
+            if (entity.type === 'group' && groupChats.getGroupBlock) return groupChats.getGroupBlock(entity.item)[0];
+            return null; // tag folders are drawn by SillyTavern only
+        },
+        fill: (el, item, id, bust) => fillCharacterBlock(jq(el), item, id, bust),
+        filter: () => script.entitiesFilter,
+    },
+    members: {
+        pager: '#rm_group_members_pagination',
+        list: '#rm_group_members',
+        blocks: () => html('#rm_group_members > .group_member'),
+        charBlock: (id, avatar) => memberBlockByAvatar('#rm_group_members', avatar),
+        build: (entity) => entity.type === 'character' ? newMemberBlock(entity.item, entity.id)[0] : null,
+        fill: (el, item, id, bust) => fillMemberBlock(jq(el), item, id, bust),
+        filter: () => groupChats.groupMembersFilter,
+    },
+    candidates: {
+        pager: '#rm_group_add_members_pagination',
+        list: '#rm_group_add_members',
+        blocks: () => html('#rm_group_add_members > .group_member'),
+        charBlock: (id, avatar) => memberBlockByAvatar('#rm_group_add_members', avatar),
+        build: (entity) => entity.type === 'character' ? newMemberBlock(entity.item, entity.id)[0] : null,
+        fill: (el, item, id, bust) => fillMemberBlock(jq(el), item, id, bust),
+        filter: () => groupChats.groupCandidatesFilter,
+    },
+};
+
+/** The entity arrays each list pages through, captured when SillyTavern last drew it. */
+const sources = {};
+
+/** Captures the lists SillyTavern pages through, so in-place changes also hold when the page is turned. */
 export function installListCapture() {
     const fn = globalThis.jQuery?.fn;
     const original = fn?.pagination;
     if (typeof original !== 'function' || original.ltsWrapped) return;
     const wrapped = function (options, ...rest) {
         try {
-            if (options && typeof options === 'object' && Array.isArray(options.dataSource) && this.is?.(PAGER)) {
-                listEntities = options.dataSource;
+            if (options && typeof options === 'object' && Array.isArray(options.dataSource)) {
+                for (const [key, d] of Object.entries(PAGED)) {
+                    if (this.is?.(d.pager)) sources[key] = options.dataSource;
+                }
             }
         } catch { /* never get in SillyTavern's way */ }
         return original.call(this, options, ...rest);
@@ -468,23 +550,25 @@ export function installListCapture() {
     fn.pagination = wrapped;
 }
 
-export const listCaptured = () => Array.isArray(listEntities);
+export const listCaptured = () => Array.isArray(sources.main);
 
-function pager() {
-    return globalThis.jQuery?.(PAGER)?.data?.('pagination')?.model ?? null;
+function pagerModel(key) {
+    return jq(PAGED[key].pager)?.data?.('pagination')?.model ?? null;
 }
-
-function filtersActive() {
-    try { return !!script.entitiesFilter?.hasAnyFilter?.(); } catch { return false; }
-}
-
-const shownBlocks = () => html(`${LIST} > .character_select, ${LIST} > .group_select, ${LIST} > .bogus_folder_select`);
-const characterBlock = (id) => document.querySelector(`${LIST} .character_select[data-chid="${id}"]`);
-const groupBlock = (id) => html(`${LIST} .group_select`).find(el => el.getAttribute('data-grid') === String(id)) ?? null;
 
 function thumbnail(avatar, bust = false) {
     return avatar && avatar !== 'none' ? script.getThumbnailUrl('avatar', avatar, bust) : script.default_avatar;
 }
+
+function printTags($el, id) {
+    try {
+        mods?.tags?.printTagList?.($el.find('.tags'), { forEntityOrKey: id, tagOptions: { isCharacterList: true } });
+    } catch (error) {
+        log.debug('tag list refresh failed', error);
+    }
+}
+
+const isFav = (item) => item.fav === true || item.fav == 'true';
 
 /** Mirrors SillyTavern's getCharacterBlock for one entry, editing it in place. */
 function fillCharacterBlock($el, item, id, bust = false) {
@@ -496,22 +580,18 @@ function fillCharacterBlock($el, item, id, bust = false) {
     $el.find('.avatar').attr('title', `[Character] ${item.name}\nFile: ${item.avatar}`);
     $el.find('.ch_name').text(item.name).attr('title', `[Character] ${item.name}`);
     if (powerUser.power_user?.show_card_avatar_urls) $el.find('.ch_avatar_url').text(item.avatar);
-    $el.toggleClass('is_fav', item.fav === true || item.fav == 'true');
+    $el.toggleClass('is_fav', isFav(item));
     $el.find('.ch_fav').val(item.fav);
     const description = item.data?.creator_notes || '';
     $el.find('.ch_description').text(description).toggle(!!description);
     const auxField = powerUser.power_user?.aux_field || 'character_version';
     const aux = (item.data && item.data[auxField]) || '';
     $el.find('.character_version').text(aux).toggle(!!aux);
-    try {
-        mods?.tags?.printTagList?.($el.find('.tags'), { forEntityOrKey: id, tagOptions: { isCharacterList: true } });
-    } catch (error) {
-        log.debug('tag list refresh failed', error);
-    }
+    printTags($el, id);
 }
 
 function newCharacterBlock(item, id) {
-    const $el = globalThis.jQuery('#character_template .character_select').clone();
+    const $el = jq('#character_template .character_select').clone();
     $el.find('.ch_fav_icon').css('display', 'none');
     const assistant = mods?.welcome?.getPermanentAssistantAvatar?.();
     if (item.avatar !== assistant) $el.find('.ch_assistant').remove();
@@ -519,17 +599,44 @@ function newCharacterBlock(item, id) {
     return $el;
 }
 
-function blockForEntity(entity) {
-    if (entity.type === 'character') return newCharacterBlock(entity.item, entity.id)[0];
-    if (entity.type === 'group' && groupChats.getGroupBlock) return groupChats.getGroupBlock(entity.item)[0];
-    return null; // tag folders are drawn by SillyTavern only
+/** Mirrors SillyTavern's getGroupCharacterBlock (group editor lists) for one entry, editing it in place. */
+function fillMemberBlock($el, item, id, bust = false) {
+    $el.data('id', item.avatar);
+    $el.attr('data-chid', id);
+    const src = thumbnail(item.avatar, bust);
+    const img = $el.find('.avatar img');
+    if (img.attr('src') !== src) img.attr('src', src);
+    img.attr('title', item.avatar);
+    $el.find('.ch_name').text(item.name);
+    $el.find('.ch_fav').val(String(isFav(item)));
+    $el.toggleClass('is_fav', isFav(item));
+    const auxField = powerUser.power_user?.aux_field || 'character_version';
+    const aux = (item.data && item.data[auxField]) || '';
+    $el.find('.character_version').text(aux).toggle(!!aux);
+    printTags($el, id);
 }
 
-function isShown(entity) {
-    if (entity.type === 'character') return !!characterBlock(entity.id);
+function newMemberBlock(item, id) {
+    const $el = jq('#group_member_template .group_member').clone();
+    fillMemberBlock($el, item, id);
+    const group = openGroup();
+    $el.toggleClass('disabled', !!group?.disabled_members?.includes(item.avatar));
+    return $el;
+}
+
+function openGroup() {
+    const id = groupChats.openGroupId;
+    return id ? st.groups.find(g => g.id === id) ?? null : null;
+}
+
+function isShown(key, entity) {
+    const d = PAGED[key];
+    if (entity.type === 'character') return !!d.charBlock(entity.id, entity.item?.avatar);
     if (entity.type === 'group') return !!groupBlock(entity.item?.id);
     return true;
 }
+
+const groupBlock = (id) => html(`${MAIN} .group_select`).find(el => el.getAttribute('data-grid') === String(id)) ?? null;
 
 function forEachEntity(list, fn) {
     for (const entity of list) {
@@ -539,50 +646,115 @@ function forEachEntity(list, fn) {
 }
 
 function removeEntity(list, match) {
+    let removed = false;
     for (let i = list.length - 1; i >= 0; i--) {
-        if (match(list[i])) list.splice(i, 1);
-        else if (Array.isArray(list[i].entities)) removeEntity(list[i].entities, match);
+        if (match(list[i])) {
+            list.splice(i, 1);
+            removed = true;
+        } else if (Array.isArray(list[i].entities)) {
+            removed = removeEntity(list[i].entities, match) || removed;
+        }
+    }
+    return removed;
+}
+
+function insertAtEnd(key, el) {
+    const d = PAGED[key];
+    // An empty list shows a "no items" placeholder: it goes once something is in the list.
+    document.querySelector(d.list)?.querySelector(':scope > .empty_block')?.remove();
+    const last = d.blocks().pop();
+    if (last) last.after(el);
+    else document.querySelector(d.list)?.prepend(el);
+}
+
+/** Counter ("1-50 .. 120") and the next-page button, after the list grew or shrank. */
+function updatePager(key) {
+    const model = pagerModel(key);
+    const list = sources[key];
+    if (!model || !list) return;
+    model.totalNumber = list.length;
+    const total = list.length;
+    const pageSize = Number(model.pageSize) || 1;
+    const page = Number(model.pageNumber) || 1;
+    const totalPage = Math.max(Math.ceil(total / pageSize), 1);
+    const root = document.querySelector(PAGED[key].pager);
+    if (!root) return;
+    const nav = root.querySelector('.paginationjs-nav');
+    if (nav) nav.textContent = `${(page - 1) * pageSize + 1}-${Math.min(page * pageSize, total)} .. ${total}`;
+    const next = root.querySelector('.paginationjs-next');
+    if (next) {
+        const enable = page < totalPage;
+        if (enable && next.classList.contains('disabled')) {
+            next.className = 'paginationjs-next J-paginationjs-next';
+            next.setAttribute('data-num', String(page + 1));
+            next.setAttribute('title', 'Next page');
+        } else if (!enable && !next.classList.contains('disabled')) {
+            next.className = 'paginationjs-next disabled';
+            next.removeAttribute('data-num');
+            next.removeAttribute('title');
+        }
+    }
+    // The page being shown has nothing left on it (its last entry was removed): show the page before it.
+    if (page > totalPage && page > 1 && !PAGED[key].blocks().length) {
+        try { jq(PAGED[key].pager).pagination('go', totalPage); } catch { /* ignore */ }
     }
 }
 
 /** After an entry left the visible page, pull the next entry from the following page into the last slot. */
-function backfillPage() {
-    const model = pager();
-    if (!listEntities || !model) return;
+function backfillPage(key) {
+    const model = pagerModel(key);
+    const list = sources[key];
+    if (!list || !model) return;
     const pageSize = Number(model.pageSize) || 0;
     const page = Number(model.pageNumber) || 1;
     if (!pageSize) return;
-    const end = Math.min(page * pageSize, listEntities.length);
-    const blocks = shownBlocks();
-    for (let i = (page - 1) * pageSize; i < end && blocks.length < pageSize; i++) {
-        const entity = listEntities[i];
-        if (!entity || isShown(entity)) continue;
-        const el = blockForEntity(entity);
+    const end = Math.min(page * pageSize, list.length);
+    let shown = PAGED[key].blocks().length;
+    for (let i = (page - 1) * pageSize; i < end && shown < pageSize; i++) {
+        const entity = list[i];
+        if (!entity || isShown(key, entity)) continue;
+        const el = PAGED[key].build(entity);
         if (!el) continue;
-        const last = shownBlocks().pop();
-        if (last) last.after(el);
-        else document.querySelector(LIST)?.prepend(el);
-        blocks.push(el);
+        insertAtEnd(key, el);
+        shown++;
     }
 }
 
-/** A new entry goes at the end of the list: drawn only if the end of the list is on the page being shown. */
-function appendEntity(entity) {
-    if (!listEntities || filtersActive()) return;
-    listEntities.push(entity);
-    const model = pager();
-    if (model) model.totalNumber = listEntities.length;
-    if (!model) return;
-    const pageSize = Number(model.pageSize) || 0;
-    const page = Number(model.pageNumber) || 1;
-    const index = listEntities.length - 1;
-    if (pageSize && index >= (page - 1) * pageSize && index < page * pageSize) {
-        const el = blockForEntity(entity);
-        if (!el) return;
-        const last = shownBlocks().pop();
-        if (last) last.after(el);
-        else document.querySelector(LIST)?.prepend(el);
+/** Does this entity pass the filter (search text, tags) the list is currently showing? */
+function passesFilter(key, entity) {
+    try {
+        const filter = PAGED[key].filter();
+        if (!filter?.hasAnyFilter?.()) return true;
+        return filter.applyFilters([entity]).length > 0;
+    } catch (error) {
+        log.debug('filter check failed', error);
+        return false;
     }
+}
+
+/** A new entry goes at the end of the list (if it passes the list's filter); drawn only if the end is on screen. */
+function appendEntity(key, entity) {
+    const list = sources[key];
+    if (!list || !passesFilter(key, entity)) return;
+    list.push(entity);
+    updatePager(key);
+    const model = pagerModel(key);
+    const pageSize = Number(model?.pageSize) || 0;
+    const page = Number(model?.pageNumber) || 1;
+    const index = list.length - 1;
+    if (pageSize && index >= (page - 1) * pageSize && index < page * pageSize) {
+        const el = PAGED[key].build(entity);
+        if (el) insertAtEnd(key, el);
+    }
+}
+
+/** Removes the entries matching `match` from a list (data and screen), then closes the gap. */
+function removeFromList(key, match, blockOf) {
+    const list = sources[key];
+    if (list) removeEntity(list, match);
+    blockOf()?.remove();
+    updatePager(key);
+    backfillPage(key);
 }
 
 function refreshGroupBlocksWith(avatar) {
@@ -611,10 +783,84 @@ function refreshRecentForCharacter(avatar, character, newAvatar = avatar) {
     }
 }
 
-/** Fallback when the list could not be captured: redraw it the old way rather than leave it wrong. */
+// ------------------------------------------------------------------ World Info "Filter to Characters" dropdowns
+
+const fileNameOf = (avatar) => String(avatar ?? '').replace(/\.[^/.]+$/, '');
+
+/** Each open World Info entry has a character picker listing characters by file name: keep them current. */
+function updateWiCharacterOptions({ rename, remove, add }) {
+    for (const select of html('select[name="characterFilter"]')) {
+        let changed = false;
+        const options = Array.from(select.options).filter(o => o.getAttribute('data-type') === 'character');
+        if (rename) {
+            for (const o of options) {
+                if (o.textContent === rename[0]) { o.textContent = rename[1]; changed = true; }
+            }
+        }
+        if (remove) {
+            for (const o of options) {
+                if (o.textContent === remove) { o.remove(); changed = true; }
+            }
+        }
+        if (add && !options.some(o => o.textContent === add)) {
+            const option = document.createElement('option');
+            option.textContent = add;
+            option.setAttribute('data-type', 'character');
+            const firstTag = Array.from(select.options).find(o => o.getAttribute('data-type') === 'tag');
+            select.insertBefore(option, firstTag ?? null);
+            changed = true;
+        }
+        if (changed) {
+            try { jq(select).trigger('change.select2'); } catch { /* not a select2 */ }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ data keyed by a character's file name
+
+/**
+ * When a character is renamed, its file name changes, and SillyTavern moves everything it keeps under the old
+ * name (tags, extra lorebooks, the "assistant" choice, attachments, gallery folder). The renaming tab does that;
+ * other tabs do it here in memory, so a later save from them doesn't put the old names back.
+ */
+function moveCharacterKeys(oldAvatar, newAvatar) {
+    try {
+        const tagMap = mods?.tags?.tag_map;
+        if (tagMap && Object.hasOwn(tagMap, oldAvatar)) {
+            tagMap[newAvatar] = tagMap[oldAvatar] || [];
+            delete tagMap[oldAvatar];
+        }
+        const oldName = fileNameOf(oldAvatar);
+        const newName = fileNameOf(newAvatar);
+        const charLore = worldInfo.world_info?.charLore?.find?.(x => x.name == oldName);
+        if (charLore) charLore.name = newName;
+        const charNote = st.extensionSettings?.note?.chara?.find?.(x => x.name == oldName);
+        if (charNote) charNote.name = newName;
+        for (const bag of [st.extensionSettings?.character_attachments, st.extensionSettings?.gallery?.folders]) {
+            if (bag && Object.hasOwn(bag, oldAvatar)) {
+                bag[newAvatar] = bag[oldAvatar];
+                delete bag[oldAvatar];
+            }
+        }
+        if (mods?.accountStorage?.getItem?.('assistant') === oldAvatar) mods.accountStorage.setItem('assistant', newAvatar);
+    } catch (error) {
+        log.debug('moving character data failed', error);
+    }
+}
+
+// ------------------------------------------------------------------ characters
+
+/** Fallback when the main list could not be captured: redraw it the old way rather than leave it wrong. */
 function fallbackRedraw() {
     log.debug('character list not captured; redrawing it');
     script.printCharactersDebounced();
+}
+
+function refreshCharacterEverywhere(id, target, avatar, bust = false) {
+    for (const key of Object.keys(PAGED)) {
+        const el = PAGED[key].charBlock(id, avatar);
+        if (el) PAGED[key].fill(el, target, id, bust);
+    }
 }
 
 export function characterChanged(avatar, { avatarChanged = false } = {}) {
@@ -628,8 +874,7 @@ export function characterChanged(avatar, { avatarChanged = false } = {}) {
         const target = st.characters[id];
         if (!target || target.avatar !== avatar) return;
         replaceInPlace(target, fresh, id === selectedChid() ? ['chat'] : []);
-        const el = characterBlock(id);
-        if (el) fillCharacterBlock(globalThis.jQuery(el), target, id, avatarChanged);
+        refreshCharacterEverywhere(id, target, avatar, avatarChanged);
         refreshRecentForCharacter(avatar, target);
         refreshGroupBlocksWith(avatar);
         if (id === selectedChid() && st.menuType === 'character_edit') {
@@ -658,8 +903,12 @@ async function addCharacter(avatar) {
     if (!fresh || st.characters.some(c => c.avatar === avatar)) return;
     st.characters.push(fresh);
     const id = st.characters.length - 1;
-    if (!listCaptured()) return fallbackRedraw();
-    appendEntity(script.characterToEntity(fresh, id));
+    const entity = () => ({ item: fresh, id, type: 'character' });
+    if (!listCaptured()) fallbackRedraw();
+    else appendEntity('main', script.characterToEntity(fresh, id));
+    // The group editor's "add members" list, if a group is open (a new character is never a member yet).
+    if (openGroup() && sources.candidates) appendEntity('candidates', entity());
+    updateWiCharacterOptions({ add: fileNameOf(avatar) });
 }
 
 export function characterRenamed(oldAvatar, newAvatar) {
@@ -671,16 +920,19 @@ export function characterRenamed(oldAvatar, newAvatar) {
         const fresh = await fetchCharacter(newAvatar);
         if (!fresh) return;
         const target = st.characters[id];
+        moveCharacterKeys(oldAvatar, newAvatar);
         replaceInPlace(target, fresh, id === selectedChid() ? ['chat'] : []);
-        const el = characterBlock(id);
-        if (el) fillCharacterBlock(globalThis.jQuery(el), target, id);
+        refreshCharacterEverywhere(id, target, oldAvatar);
         refreshRecentForCharacter(oldAvatar, target, newAvatar);
         for (const group of st.groups) {
-            if (!Array.isArray(group.members)) continue;
-            const i = group.members.indexOf(oldAvatar);
-            if (i >= 0) group.members[i] = newAvatar;
+            for (const field of ['members', 'disabled_members']) {
+                if (!Array.isArray(group[field])) continue;
+                const i = group[field].indexOf(oldAvatar);
+                if (i >= 0) group[field][i] = newAvatar;
+            }
         }
         refreshGroupBlocksWith(newAvatar);
+        updateWiCharacterOptions({ rename: [fileNameOf(oldAvatar), fileNameOf(newAvatar)] });
     });
 }
 
@@ -695,21 +947,29 @@ export function characterDeleted(avatar) {
         if (n === id) script.setCharacterId(undefined);
         else if (n !== null && n > id) script.setCharacterId(n - 1);
         removeRecent(el => !el.getAttribute('data-group') && el.getAttribute('data-avatar') === avatar);
-        if (!listCaptured()) return fallbackRedraw();
-        removeEntity(listEntities, e => e.type === 'character' && Number(e.id) === id);
-        forEachEntity(listEntities, (e) => { if (e.type === 'character' && Number(e.id) > id) e.id = Number(e.id) - 1; });
-        const model = pager();
-        if (model) model.totalNumber = listEntities.length;
-        characterBlock(id)?.remove();
-        for (const el of html(`${LIST} .character_select`)) {
-            const n = Number(el.getAttribute('data-chid'));
-            if (n > id) {
-                el.setAttribute('data-chid', String(n - 1));
-                el.id = `CharID${n - 1}`;
+        updateWiCharacterOptions({ remove: fileNameOf(avatar) });
+        if (!listCaptured()) fallbackRedraw();
+        for (const key of Object.keys(PAGED)) {
+            if (key === 'main' && !listCaptured()) continue;
+            const block = PAGED[key].charBlock(id, avatar);
+            const list = sources[key];
+            if (list) {
+                removeEntity(list, e => e.type === 'character' && Number(e.id) === id);
+                forEachEntity(list, (e) => { if (e.type === 'character' && Number(e.id) > id) e.id = Number(e.id) - 1; });
             }
+            block?.remove();
+            // Entries after it moved down one place in SillyTavern's character array.
+            for (const el of PAGED[key].blocks()) {
+                const chid = Number(el.getAttribute('data-chid'));
+                if (el.hasAttribute('data-chid') && chid > id) {
+                    el.setAttribute('data-chid', String(chid - 1));
+                    if (key === 'main') el.id = `CharID${chid - 1}`;
+                }
+            }
+            updatePager(key);
+            backfillPage(key);
         }
         refreshGroupBlocksWith(avatar);
-        backfillPage();
     });
 }
 
@@ -730,6 +990,8 @@ export function characterExternal(file) {
     });
 }
 
+// ------------------------------------------------------------------ groups
+
 function refreshRecentForGroup(group) {
     for (const el of recentItems()) {
         if (el.getAttribute('data-group') !== group.id) continue;
@@ -742,6 +1004,34 @@ function refreshRecentForGroup(group) {
         }
         markRecentModified();
     }
+}
+
+/**
+ * The group open in this tab's group editor changed elsewhere: move characters between its "members" and
+ * "add members" lists (removed from one, added at the end of the other) and update "disabled" marks.
+ */
+function syncOpenGroupEditor(group, before) {
+    if (!openGroup() || openGroup() !== group) return;
+    const was = new Set(before.members ?? []);
+    const now = new Set(group.members ?? []);
+    const entityFor = (avatar) => {
+        const id = st.characters.findIndex(c => c.avatar === avatar);
+        return id < 0 ? null : { item: st.characters[id], id, type: 'character' };
+    };
+    for (const avatar of was) {
+        if (now.has(avatar)) continue;
+        removeFromList('members', e => e.item?.avatar === avatar, () => PAGED.members.charBlock(-1, avatar));
+        const entity = entityFor(avatar);
+        if (entity) appendEntity('candidates', entity);
+    }
+    for (const avatar of now) {
+        if (was.has(avatar)) continue;
+        removeFromList('candidates', e => e.item?.avatar === avatar, () => PAGED.candidates.charBlock(-1, avatar));
+        const entity = entityFor(avatar);
+        if (entity) appendEntity('members', entity);
+    }
+    const disabled = new Set(group.disabled_members ?? []);
+    for (const el of PAGED.members.blocks()) el.classList.toggle('disabled', disabled.has(jq(el).data('id')));
 }
 
 /** Groups: anything changed, added or deleted. Compares with the server and updates each entry in place. */
@@ -757,26 +1047,22 @@ export function groupsChanged(hint = {}) {
             const i = st.groups.indexOf(group);
             if (i >= 0) st.groups.splice(i, 1);
             removeRecent(el => el.getAttribute('data-group') === group.id);
-            if (listCaptured()) {
-                removeEntity(listEntities, e => e.type === 'group' && e.item?.id === group.id);
-                const model = pager();
-                if (model) model.totalNumber = listEntities.length;
-            }
-            groupBlock(group.id)?.remove();
-            if (listCaptured()) backfillPage();
+            if (listCaptured()) removeFromList('main', e => e.type === 'group' && e.item?.id === group.id, () => groupBlock(group.id));
+            else groupBlock(group.id)?.remove();
         }
         // Changed
         for (const group of st.groups) {
             const next = byId.get(group.id);
             if (!next) continue;
             const selected = group.id === st.selectedGroup;
-            const before = JSON.stringify(group);
+            const before = JSON.parse(JSON.stringify(group));
             replaceInPlace(group, next, selected ? ['chat_id'] : []);
             if (!selected && hint.keepChat?.[group.id]) group.chat_id = hint.keepChat[group.id];
-            if (JSON.stringify(group) === before) continue;
+            if (JSON.stringify(group) === JSON.stringify(before)) continue;
             const el = groupBlock(group.id);
             if (el && groupChats.getGroupBlock) el.replaceWith(groupChats.getGroupBlock(group)[0]);
             refreshRecentForGroup(group);
+            syncOpenGroupEditor(group, before);
         }
         // Added
         const known = new Set(st.groups.map(g => g.id));
@@ -784,7 +1070,7 @@ export function groupsChanged(hint = {}) {
             if (known.has(next.id)) continue;
             st.groups.push(next);
             if (!listCaptured()) { fallbackRedraw(); continue; }
-            appendEntity(script.groupToEntity(next));
+            appendEntity('main', script.groupToEntity(next));
         }
     });
 }

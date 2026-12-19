@@ -159,8 +159,10 @@ You can also untick **Enabled** in the extension settings, or disable the extens
 | **Continue group chains automatically** | Off by default. If the tab that started a group's replies closes before every member has replied, the tab that receives the finished reply lets the remaining members reply by itself. Off: you get a notice with a button instead. |
 | **Close chat in all other tabs** (button) | Asks for confirmation (showing how many other tabs and devices are connected), then sends every other tab and device signed in as you back to the start screen. Replies being generated there finish and are saved in the background; a tab that was editing gets its typed text offered back. This tab and other users aren't affected. |
 | **Events in other tabs** | See below. Default *Minimal* is recommended. |
-| **Live settings keys** | Dotted paths (`extension_settings.…` or `power_user.…`) pushed to other tabs immediately. Add any other setting you want to stay consistent across tabs. |
+| **Live settings keys** | Dotted paths (`extension_settings.…` or `power_user.…`) pushed to other tabs immediately. Add any other setting you want to stay consistent across tabs. Live Tab Sync's own settings are always mirrored and don't need to be listed. |
 | **Status dot / Debug logging** | Cosmetic / troubleshooting. |
+
+Every Live Tab Sync setting is kept the same in all your tabs and devices in real time. A change in one tab applies at once in the others; a field being edited there loses focus and shows the new value. A tab that was offline catches up when it reconnects. A tab where Live Tab Sync is turned off (and reloaded) works like normal SillyTavern and doesn't take part until it's turned on again.
 
 ### Events in other tabs (extension compatibility)
 The tab that does something is the **owner** of that action. It runs everything as vanilla, including every extension's side effects. Other tabs viewing the chat are **spectators**. They render updates through SillyTavern's own rendering, so regex display scripts, formatting and reasoning blocks all work. By default they **don't** fire the events that make extensions act, so summaries, TTS, Quick Reply automation and translation happen **once**, not once per tab. (In SillyTavern, `CHARACTER_MESSAGE_RENDERED` is not "render only": Quick Replies, Summarize, TTS and Translate all act on it.)
@@ -214,43 +216,69 @@ Tested with chats of 10,000 messages (12 MB) and 30,000 messages (36 MB): both t
 - The regex scripts editor list in another tab updates the next time it's opened. The scripts themselves apply immediately.
 
 ## Changelog
-- **1.4.4 (extension only; works with plugin 1.4.0, which is unchanged):** Fix for "Close chat in all other tabs". When a tab that was generating is told to close its chat, it skips saving the half-finished reply, because the plugin saves the whole reply. In 1.4.3, that skip covered every chat save from the tab for a few seconds after the close, so a message sent in another chat straight away could be lost. It now covers only the chat being closed, and only while it closes.
-- **1.4.3 (extension only; works with plugin 1.4.0, which is unchanged):** Editing, group chains, background tabs, and a new button.
-  - **Editing the same message in two tabs** is no longer blocked. The "Being edited in another tab" label stays on the message, but its edit, delete and swipe buttons work. The first save wins: other open edits of that message close and offer their typed text back. Opening an edit on a message that's already open elsewhere shows a short notice.
+Newest first. Each plugin release is followed by the extension releases made while it was the latest plugin. The first two numbers of the plugin and extension versions must match.
+
+### 1.4
+**Plugin 1.4.0**: Each chat save now carries the chat's preview data (last message, message count, date and file size), so other tabs can update list entries in place. Chats deleted on disk are reported to tabs. Version file `plugin-x.y.z.txt` in the folder root.
+- **Extension 1.4.5**: Every Live Tab Sync setting is now the same in all your tabs and devices, in real time.
+  - **All of this extension's settings** are mirrored, including any added in later versions. Nothing outside Live Tab Sync's own settings is affected.
+  - **A change applies at once everywhere:** checkboxes, menus, the number field, the event overrides and the live settings keys. If another tab is editing that same field, the field loses focus and shows the new value straight away. Other fields being edited keep their focus.
+  - **Only the changed settings are sent**, so two tabs changing different settings at the same moment both keep their change.
+  - **A tab that was offline** (sleeping, lost connection) catches up from the saved settings when it reconnects, then sends anything it changed meanwhile.
+  - **Fixed:** a tab still holding old values could put them back on disk with its next settings save, because these settings weren't synced before.
+  - **Fixed:** "Maximum reply duration" now keeps to its 1 to 240 minute range, and shows the value in use once you leave the field.
+  - **Fixed:** after unticking "Enabled", the status line said "Disabled" while sync was still running until the reload. It now says it stops when the page is reloaded, and the status dot stays until then.
+- **Extension 1.4.4**: "Close chat in all other tabs": a tab told to close its chat while generating skips saving the half-finished reply, because the plugin saves the whole reply. In 1.4.3 that skip covered every chat save from the tab for a few seconds, so a message sent in another chat straight away could be lost. It now covers only the chat being closed, and only while it closes.
+- **Extension 1.4.3**: Editing, group chains, background tabs, and a new button.
+  - **Editing the same message in two tabs** is no longer blocked. The first save wins; other open edits of that message close and offer their typed text back.
   - **New setting, "Continue group chains automatically"** (off by default): if the tab that started a group's replies closes mid-chain, another tab lets the remaining members reply without the button.
-  - **Background tabs:** a hidden tab that's generating keeps streaming smoothly to other tabs. Text is passed on as it arrives instead of on a timer, which browsers slow to once a second in hidden tabs. In a test with slowed timers, other tabs saw 32 updates in 4 seconds instead of 4.
-  - **New button, "Close chat in all other tabs"**, in the extension settings. It asks for confirmation, showing how many other tabs are connected and how many have a chat open. It then sends them all back to the start screen. Replies being generated there finish and are saved in the background, and editing tabs get their typed text offered back.
-- **1.4.2 (extension only; works with plugin 1.4.0, which is unchanged):** Five list inconsistencies fixed.
-  - **Pins:** a pinned chat renamed in another tab stays pinned here under its new name. Before, the pin was lost until reload.
-  - **Character renames:** tags, extra lorebooks, the character Author's Note, attachments, the gallery folder and the "assistant" choice now move to the new name in every tab. Before, other tabs showed no tags for the renamed character, and a settings save from one of them could put the old names back.
-  - **Character list page counter:** the counter and the next-page button now update when an entry is added or removed. A page left empty steps back one page.
-  - **Group editor:** its member and "add members" lists now update in place for new, renamed, edited and deleted characters, and when members are added or removed in another tab. Open World Info character pickers update too.
-  - **Active search or tag filter:** a new character from another tab appears only if it matches the filter. Before, it never appeared until the filter changed.
-- **1.4.1 (extension only; works with plugin 1.4.0, which is unchanged):** Version-mismatch warning.
-  - **Version rule:** the first two numbers of the plugin and extension versions must match (1.4.x with 1.4.x). The last number can differ, because it only goes up for a fix to one part.
-  - **New `src/version-check.js`:** compares the plugin's version with the extension's own. It checks when the page loads (from the plugin's `/info`) and on every connect or reconnect (from the plugin's welcome message), so a plugin that changed while a tab was open is caught without a reload.
-  - **When the first two numbers differ:** sync keeps running, and the extension shows:
-    - a red toast on every page load, at most once per load;
-    - the line "Version mismatch: plugin X / extension Y" in its status line in Extensions → Live Tab Sync;
-    - a warning in the browser console.
-  - **Extension sends its version when it connects:** plugin 1.4.0 ignores it, so it changes nothing yet.
-  - **`manifest.json`:**
-    - version 1.4.1;
-    - author `Samrwk99`;
-    - `homePage` set to https://github.com/Samrwk99/live-tab-sync, so SillyTavern's extension manager links to the repository.
-  - **Version file:** the extension's is now `extension-1.4.1.txt` and explains the rule. The plugin stays at 1.4.0 with `plugin-1.4.0.txt`.
-- **1.4.0:** Lists update in place. The welcome screen's recent chats, the past-chats popup and the character/group list now change instantly when another tab renames, deletes, edits or adds something, or sends a message: names and previews change where they are, deleted entries close the gap, new characters and groups go at the end, and nothing is re-sorted or redrawn. Both folders also have a version file in their root (`plugin-x.y.z.txt` / `extension-x.y.z.txt`). Before, the character list was redrawn and jumped back to the first page, and the welcome screen didn't update at all.
-- **1.3.7:** Fixes a packaging mistake in the 1.3.4–1.3.6 extension zips: the settings panel file (settings.html) was missing, which stopped the extension from starting, so tabs did not sync at all. The extension zip now contains every file, and a missing or broken settings panel can no longer stop sync from starting.
-- **1.3.6:** If a character was deleted and added back with the same name, changes made to its chats outside a synced tab (other tools, manual edits) were no longer noticed until the server restarted; the chat folder is now watched again.
-- **1.3.5:** Small hardening. Edit-watching also works when a hidden leftover edit box exists in another message; the progress poller stops itself after a fallback to plain generation; malformed generation metadata from a tab can no longer end up in the saved task.
-- **1.3.4:** Performance and fallback polish. Watching for an open message edit is now very cheap even in huge chats (it used to scan the whole chat several times a second). When the sync's generation proxy can't be used and the tab falls back to plain SillyTavern, it no longer re-sends requests your AI provider rejected on purpose (e.g. a 404 from the provider), and it gives the chat lock back before falling back.
-- **1.3.3:** Fixes for chats staying locked: if a tab's "I'm done generating" message was lost (for example during a connection drop), other tabs stayed locked out of the chat until that tab closed; it is now given back when the tab reconnects. A lock the server granted after the tab had given up waiting is now handed back too.
-- **1.3.2:** Second audit. A tab set to replay every event (spectator tier "everything") no longer tries to take the generation lock while it is only watching, which showed a false "busy" warning. A finished reply is now also kept on disk when the tab that took it over closes before it could save it (previously it survived only until the server restarted). If SillyTavern's own IP whitelist refuses the plugin's internal calls, saves and generations go straight to SillyTavern and the server log says what to change. Malformed messages are ignored cleanly.
-- **1.3.1:** Audit fixes. Security: room names are now checked so one user can never point the sync at another user's chat files on a multi-user server; size limits on names and one-time tickets. Reliability: a reply that finishes while no tab is connected is now reliably kept for the next tab (it could fail to be stored); two tabs can no longer both commit the same reply; rooms dropped from memory no longer lose their revision counter or get dropped mid-save. Extension: if the plugin disappears while a page is open, saves and replies go straight to SillyTavern instead of failing; a chat change that fails to draw reloads the chat instead of leaving edit locking stuck.
-- **1.3.0:** Editing across tabs: a soft per-message lock, edits that survive changes elsewhere, a restore/copy notice when a message you were editing is changed or deleted, and edits made offline are applied again after reconnecting. Reconnect catch-up now notices changes that didn't alter the message count. Dead-connection detection after sleep or a network change. Interrupted group reply chains offer a one-click continue. A reload requested right after another no longer gets lost. The extension needs this version of the plugin (protocol 2).
-- **1.2.0:** Automatic fallback to Server-Sent Events when a proxy blocks WebSockets. Safer reconnects: a tab that owns a reply resends its latest text after a dropped connection, and slow tabs skip intermediate snapshots instead of building up a backlog. Large chats: cheaper saves and file checks, and a memory limit for idle chats. Fixed the file watcher going quiet after SillyTavern's first save of a chat (changes made on disk or by a tab without the extension were missed). Fixed a possible endless reload when the server and SillyTavern count a chat's messages differently. Stale unfinished work is discarded after 24 hours.
-- **1.1.0:** Personas (name, description, avatar) and global regex scripts sync across tabs, and another tab's settings save no longer reverts them. Existing installs get the new live keys automatically.
-- **1.0.0:** First release.
+  - **Background tabs:** a hidden tab that's generating keeps streaming smoothly to other tabs.
+  - **New button, "Close chat in all other tabs"**, in the extension settings.
+- **Extension 1.4.2**: Five list fixes.
+  - **Pins** follow a chat renamed in another tab.
+  - **Character renames:** tags, extra lorebooks, the character Author's Note, attachments, the gallery folder and the "assistant" choice move to the new name in every tab.
+  - **Character list page counter** and next-page button update when an entry is added or removed.
+  - **Group editor** lists and World Info character pickers update in place.
+  - **Search or tag filter:** a new character from another tab appears only if it matches the filter.
+- **Extension 1.4.1**: Version-mismatch warning: a toast, the status line and a console warning when the first two version numbers of plugin and extension differ. `manifest.json` author `Samrwk99` and `homePage` https://github.com/Samrwk99/live-tab-sync.
+- **Extension 1.4.0**: Lists update in place. The welcome screen's recent chats, the past-chats popup and the character/group list change instantly when another tab renames, deletes, edits or adds something, or sends a message, without re-sorting or jumping back to the first page. Version file `extension-x.y.z.txt` in the folder root.
+
+### 1.3
+**Plugin 1.3.7**: N/A
+- **Extension 1.3.7**: Fixes a packaging mistake in the 1.3.4 to 1.3.6 extension zips: the settings panel file (settings.html) was missing, which stopped the extension from starting. A missing or broken settings panel can no longer stop sync from starting.
+
+**Plugin 1.3.6**: If a character was deleted and added back with the same name, changes made to its chats outside a synced tab were no longer noticed until the server restarted; the chat folder is now watched again.
+- **Extension 1.3.6**: N/A
+
+**Plugin 1.3.5**: Malformed generation metadata from a tab can no longer end up in the saved task.
+- **Extension 1.3.5**: Edit-watching also works when a hidden leftover edit box exists in another message; the progress poller stops itself after a fallback to plain generation.
+
+**Plugin 1.3.4**: N/A
+- **Extension 1.3.4**: Watching for an open message edit is now very cheap even in huge chats. When the generation proxy can't be used and the tab falls back to plain SillyTavern, it no longer re-sends requests your AI provider rejected on purpose, and it gives the chat lock back before falling back.
+
+**Plugin 1.3.3**: N/A
+- **Extension 1.3.3**: Chats no longer stay locked when a tab's "done generating" message was lost; the lock is given back when the tab reconnects. A lock granted after the tab gave up waiting is handed back too.
+
+**Plugin 1.3.2**: A finished reply is kept on disk when the tab that took it over closes before saving it. If SillyTavern's IP whitelist refuses the plugin's internal calls, the server log says what to change. Malformed messages are ignored cleanly.
+- **Extension 1.3.2**: A tab on the "everything" spectator tier no longer takes the generation lock while only watching (false "busy" warning). Saves and generations go straight to SillyTavern when the plugin's internal calls are refused.
+
+**Plugin 1.3.1**: Security: room names are checked so one user can never reach another user's chat files; size limits on names and tickets. Reliability: a reply finished with no tab connected is kept for the next tab; two tabs can't both commit the same reply; rooms dropped from memory keep their revision counter.
+- **Extension 1.3.1**: If the plugin disappears while a page is open, saves and replies go straight to SillyTavern. A chat change that fails to draw reloads the chat.
+
+**Plugin 1.3.0**: Per-message edit locks, dead-connection detection, group chain marking, catch-up that notices changes which didn't alter the message count. Protocol 2.
+- **Extension 1.3.0**: Editing across tabs (soft lock, restore/copy notice, offline edits applied again), reconnect catch-up, one-click continue for interrupted group chains, a reload requested right after another is no longer lost. Needs plugin 1.3.0.
+
+### 1.2
+**Plugin 1.2.0**: Server-Sent Events fallback when a proxy blocks WebSockets. Slow tabs skip intermediate snapshots. Cheaper saves and file checks for large chats, and a memory limit for idle chats. Fixed the file watcher going quiet after SillyTavern's first save of a chat. Stale unfinished work is discarded after 24 hours.
+- **Extension 1.2.0**: Switches to SSE automatically. A tab that owns a reply resends its latest text after a dropped connection. Fixed a possible endless reload when the server and SillyTavern count a chat's messages differently.
+
+### 1.1
+**Plugin 1.1.0**: N/A
+- **Extension 1.1.0**: Personas (name, description, avatar) and global regex scripts sync across tabs, and another tab's settings save no longer reverts them.
+
+### 1.0
+**Plugin 1.0.0**: First release.
+- **Extension 1.0.0**: First release.
 
 ## How it works (short)
 - The extension wraps `fetch` for a small allow-list of routes. Chat saves and generation requests go to the plugin, which forwards them to SillyTavern's own routes on the same server, using your session's auth. Successful saves are diffed against the previous version, and only the changes are sent to other tabs in that chat.

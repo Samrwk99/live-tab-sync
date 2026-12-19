@@ -1,5 +1,6 @@
 import { script } from './st.js';
-import { state, settings, SPECTATOR_EVENTS, TIERS, VERSION, log } from './state.js';
+import { state, settings, SPECTATOR_EVENTS, TIERS, VERSION, DEFAULT_SETTINGS, log } from './state.js';
+import { mirrorOwnSettings } from './settings-mirror.js';
 import { getRole } from './api.js';
 
 let root = null;
@@ -33,21 +34,72 @@ function bindSettings() {
             .then(m => m.closeChatsInOtherTabs())
             .catch(error => log.warn('close chats in other tabs failed', error));
     });
-    const s = settings();
     for (const el of root.querySelectorAll('[data-lts-setting]')) {
         const key = el.getAttribute('data-lts-setting');
-        if (el.type === 'checkbox') el.checked = !!s[key];
-        else if (key === 'liveKeys') el.value = (s.liveKeys ?? []).join('\n');
-        else el.value = s[key];
+        fillField(el);
         el.addEventListener(el.tagName === 'TEXTAREA' ? 'change' : 'input', () => {
+            if (applyingRemote) return;
+            const s = settings();
             if (el.type === 'checkbox') s[key] = el.checked;
-            else if (el.type === 'number') s[key] = Math.max(1, Number(el.value) || 10);
+            else if (el.type === 'number') s[key] = clampNumber(el);
             else if (key === 'liveKeys') s.liveKeys = el.value.split('\n').map(x => x.trim()).filter(Boolean);
             else s[key] = el.value;
-            if (key === 'spectatorTier') renderEventGrid();
-            if (key === 'showStatus') updateStatus();
+            afterSettingChange([key]);
+            mirrorOwnSettings();
             script.saveSettingsDebounced();
         });
+        if (el.type === 'number') {
+            // Show the value actually in use once editing is done (out of range or empty input).
+            el.addEventListener('change', () => { if (!applyingRemote) fillField(el); });
+        }
+    }
+}
+
+function clampNumber(el) {
+    const min = el.min === '' ? -Infinity : Number(el.min);
+    const max = el.max === '' ? Infinity : Number(el.max);
+    const fallback = DEFAULT_SETTINGS[el.getAttribute('data-lts-setting')];
+    const n = el.value === '' ? NaN : Number(el.value);
+    const value = Number.isFinite(n) ? n : fallback;
+    return Math.min(max, Math.max(min, el.step === '1' ? Math.round(value) : value));
+}
+
+function fillField(el) {
+    const key = el.getAttribute('data-lts-setting');
+    const s = settings();
+    if (el.type === 'checkbox') el.checked = !!s[key];
+    else if (key === 'liveKeys') el.value = (s.liveKeys ?? []).join('\n');
+    else el.value = s[key] ?? '';
+}
+
+/** UI side effects of a setting changing, here or in another tab. */
+function afterSettingChange(keys) {
+    if (keys.includes('spectatorTier') || keys.includes('spectatorEvents')) renderEventGrid();
+    if (keys.some(k => k === 'showStatus' || k === 'enabled')) updateStatus();
+}
+
+let applyingRemote = false;
+
+/**
+ * Shows settings that another tab or device changed. A field being edited here loses focus and
+ * takes the new value straight away.
+ */
+export function applyRemoteSettings(keys) {
+    if (!root) return;
+    applyingRemote = true;
+    try {
+        const focused = document.activeElement;
+        if (focused && root.contains(focused)) {
+            const focusedKey = focused.getAttribute('data-lts-setting') ?? (focused.closest('[data-lts="events"]') ? 'spectatorEvents' : null);
+            const affected = keys.includes(focusedKey) || (focusedKey === 'spectatorEvents' && keys.includes('spectatorTier'));
+            if (affected) focused.blur();
+        }
+        for (const el of root.querySelectorAll('[data-lts-setting]')) {
+            if (keys.includes(el.getAttribute('data-lts-setting'))) fillField(el);
+        }
+        afterSettingChange(keys);
+    } finally {
+        applyingRemote = false;
     }
 }
 
@@ -73,9 +125,11 @@ function renderEventGrid() {
         const override = s.spectatorEvents?.[name];
         select.value = override === true ? 'on' : override === false ? 'off' : '';
         select.addEventListener('change', () => {
+            if (applyingRemote) return;
             s.spectatorEvents = s.spectatorEvents ?? {};
             if (select.value === '') delete s.spectatorEvents[name];
             else s.spectatorEvents[name] = select.value === 'on';
+            mirrorOwnSettings();
             script.saveSettingsDebounced();
         });
         label.append(span, select);
@@ -88,7 +142,7 @@ export function updateStatus() {
     const online = state.active && state.connected;
     const busy = !!state.room?.busy || !!state.op;
     let text;
-    if (!s.enabled) text = 'Disabled. SillyTavern is running as normal.';
+    if (!s.enabled) text = state.active ? 'Turned off: stops when the page is reloaded.' : 'Disabled. SillyTavern is running as normal.';
     else if (!state.active) text = state.inactiveReason ?? 'Not running.';
     else if (!state.connected) text = 'Connecting to the server plugin…';
     else if (!state.room) text = `Connected${state.transport === 'sse' ? ' (SSE fallback)' : ''}. No chat open.`;
@@ -115,7 +169,7 @@ export function updateStatus() {
     }
 
     let dot = document.getElementById('lts-dot');
-    if (!s.showStatus || !s.enabled) {
+    if (!s.showStatus || (!s.enabled && !state.active)) {
         dot?.remove();
         return;
     }

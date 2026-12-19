@@ -14,6 +14,7 @@ import { checkPluginVersion } from './src/version-check.js';
 import { installSession } from './src/session.js';
 import { installEditing } from './src/editing.js';
 import './src/tasks.js';
+import { startSettingsMirror } from './src/settings-mirror.js';
 
 async function probePlugin() {
     try {
@@ -70,6 +71,7 @@ async function boot() {
     installEditing();
     installLists();
     installSession();
+    startSettingsMirror();
     log.debug('character list captured:', listCaptured());
 
     socket.onConnect(({ epochChanged }) => {

@@ -161,6 +161,7 @@ You can also untick **Enabled** in the extension settings, or disable the extens
 | **Events in other tabs** | See below. Default *Minimal* is recommended. |
 | **Live settings keys** | Dotted paths (`extension_settings.…` or `power_user.…`) pushed to other tabs immediately. Add any other setting you want to stay consistent across tabs. Live Tab Sync's own settings are always mirrored and don't need to be listed. |
 | **Status dot / Debug logging** | Cosmetic / troubleshooting. |
+| **Advanced: send only the changes when saving chats larger than (MB)** | Default **0**: every chat save sends only what changed (see Large chats). A positive number: chats of that size or smaller are sent whole, larger ones send only the changes. A negative number: always send the whole chat, as before 1.5.0. Accepts whole numbers and decimals (`0,5` becomes `0.5`); an empty field means 0. Applies when you press Enter or leave the field; anything that isn't a number is refused with a note under the field, and the previous value stays. 1 MB = 1024 × 1024 bytes, measured on the chat file. |
 
 Every Live Tab Sync setting is kept the same in all your tabs and devices in real time. A change in one tab applies at once in the others; a field being edited there loses focus and shows the new value. A tab that was offline catches up when it reconnects. A tab where Live Tab Sync is turned off (and reloaded) works like normal SillyTavern and doesn't take part until it's turned on again.
 
@@ -193,10 +194,22 @@ Per-extension registration is the recommended route: it opts in one extension wi
 
 ## Large chats
 
-Tested with chats of 10,000 messages (12 MB) and 30,000 messages (36 MB): both tabs stay identical through generation, edits and external changes. What to expect with a 36 MB chat:
+Tested with chats of 10,000 messages (12 MB) and 30,000 messages (36 MB): both tabs stay identical through generation, edits and external changes.
 
-- Opening a chat in a second tab takes about as long as opening it normally.
-- Live Tab Sync adds roughly 0.1 to 0.25 s to each save (serialising, comparing and forwarding it). The rest of the 3 to 5 s before another tab shows a new message is SillyTavern itself uploading and saving the whole chat file, which it does with or without this extension.
+**Saving only the changes (1.5.0).** Normally SillyTavern uploads the whole chat every time it saves, even for a one-word edit. Live Tab Sync now sends only what changed: the tab keeps a copy of the chat as the server has it, compares each save with it, and sends a short list of the changes. The plugin rebuilds the full chat from its own copy and hands it to SillyTavern's normal save, so backups and the integrity check work as before. The saved file is byte-for-byte what a full save writes. Every save is checked (64-bit fingerprints of everything kept and of the finished chat, and the chat's revision); if anything doesn't match, the same save is sent in full straight away.
+
+Measured on one machine, editing the last message and saving (median of several saves):
+
+| Chat | Save, 1.4.5 | Save, 1.5.0 | Other tab shows it, 1.4.5 → 1.5.0 |
+|---|---|---|---|
+| 25 / 50 / 100 messages, local network | about 0.12 s | about 0.12 s | 0.14–0.23 s, unchanged |
+| 100 messages, 10 Mbit/s upload | 0.29 s | 0.13 s | 0.35 s → 0.19 s |
+| 30,000 messages (36 MB), local network | 2.5 s | 1.2 s | 2.5 s → 1.3 s |
+| 30,000 messages (36 MB), 10 Mbit/s upload | 35 s | 1.3 s | 35 s → 1.4 s |
+
+- What's left for a large chat is SillyTavern writing the whole file and its backup, which it does with or without this extension.
+- Opening a chat takes as long as before: the tab builds its copy from the chat SillyTavern downloads anyway, in short slices of idle time.
+- The tab's copy uses about as much memory as the chat file while the chat is open. With the threshold set to a negative number, no copy is kept.
 - Only the changed messages are sent to other tabs, never the whole chat. A change affecting more than 200 messages or 512 KB makes the other tabs reload the chat instead.
 - The plugin keeps recently used chats in memory to compare saves. Chats nobody has open are dropped once they exceed about 256 MB in total.
 
@@ -217,6 +230,15 @@ Tested with chats of 10,000 messages (12 MB) and 30,000 messages (36 MB): both t
 
 ## Changelog
 Newest first. Each plugin release is followed by the extension releases made while it was the latest plugin. The first two numbers of the plugin and extension versions must match.
+
+### 1.5
+**Plugin 1.5.0**: Incremental chat saves. A save can now carry only the changes (keep / drop / add lines). The plugin rebuilds the chat from its own copy, checks the fingerprint of every kept run and of the finished chat, runs the same busy and out-of-date checks as a full save, and forwards the full chat to SillyTavern's own save route, so backups and the integrity check are unchanged. If anything doesn't match it saves nothing and answers with a specific code, and the tab sends the full chat. The chat file's size is now reported to tabs (on joining a chat, after each save, and with each change) for the size threshold. The feature is announced in `/info` and on connect (`inc-save`), so a 1.5 extension with an older plugin just sends full saves.
+- **Extension 1.5.0**: Incremental chat saves.
+  - **New:** saves send only what changed. The tab keeps a copy of the chat as the server has it, built from the chat SillyTavern downloads when it opens or reloads it, and kept up to date from its own saves and other tabs' changes. Each save is compared with the copy from both ends using plain text comparison; only changed messages are read. The result is exactly what a full save writes. A 36 MB chat on a 10 Mbit/s upload now saves in about 1.3 s instead of 35 s.
+  - **Falls back to a full save** when: the threshold is negative or the chat isn't larger than it; the plugin doesn't support it; there's no copy yet; any check fails; the change is more than half the chat; a compressed request can't be read; or any error occurs.
+  - **New setting (Advanced): "Send only the changes when saving chats larger than (MB)"**, default 0 (always). Negative means never. Accepts whole numbers and decimals, `0,5` is shown as `0.5`, an empty field means 0, and anything else is refused with a note under the field. Mirrored to all tabs like every other setting. The settings panel part is one marked block that can be commented out; the saved value or the default still applies.
+  - **Saves from a tab go out one at a time**, so each is compared with the chat as the previous save left it.
+  - **Fixed:** with SillyTavern's request compression turned on (it compresses requests between 256 KB and 8 MB), the 1.4.4 skip for a closed chat's half-finished reply couldn't read the compressed request. Compressed saves are now read correctly, and can be sent incrementally too.
 
 ### 1.4
 **Plugin 1.4.0**: Each chat save now carries the chat's preview data (last message, message count, date and file size), so other tabs can update list entries in place. Chats deleted on disk are reported to tabs. Version file `plugin-x.y.z.txt` in the folder root.
@@ -282,6 +304,7 @@ Newest first. Each plugin release is followed by the extension releases made whi
 
 ## How it works (short)
 - The extension wraps `fetch` for a small allow-list of routes. Chat saves and generation requests go to the plugin, which forwards them to SillyTavern's own routes on the same server, using your session's auth. Successful saves are diffed against the previous version, and only the changes are sent to other tabs in that chat.
+- Chat saves from a tab carry only the changes (keep N lines / drop N lines / add these lines), checked by fingerprints. The plugin rebuilds the full request and forwards it to SillyTavern's save route. If the plugin doesn't support this (older than 1.5.0), the tab has no copy yet, or any check fails, the whole chat is sent as before.
 - Generation: the plugin calls the backend route itself and copies the stream to the owner tab (which parses it exactly as vanilla) and to a buffer. The owner tab relays the parsed text to the other tabs. If the owner disappears, another tab replays the buffer through SillyTavern's own stream parser and the plugin saves the result.
 - A WebSocket at `/api/plugins/live-tab-sync/ws` carries live events. It authenticates with a one-time ticket from a normal authenticated request. If WebSockets are blocked, the same messages travel over Server-Sent Events (`/events`) for updates to the tab and plain POSTs (`/send`) for messages from the tab.
 - Everything is scoped per user handle, so multi-user servers keep users separate.

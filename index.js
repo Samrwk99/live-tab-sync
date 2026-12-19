@@ -2,7 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { PLUGIN_ID, PROTOCOL, VERSION, WS_PATH } from './src/constants.js';
-import { Hub } from './src/hub.js';
+import { Hub, FEATURES } from './src/hub.js';
 import { log } from './src/log.js';
 
 const pluginDir = path.dirname(fileURLToPath(import.meta.url));
@@ -38,7 +38,7 @@ export async function init(router) {
             protocol: PROTOCOL,
             version: VERSION,
             epoch: hub.epoch,
-            features: ['ws', 'sse', 'generate-proxy', 'save-proxy', 'orphan-commit', 'watcher'],
+            features: FEATURES,
         });
     });
 

@@ -1,0 +1,6 @@
+Live Tab Sync plugin 1.5.1
+
+The first two numbers of the server plugin and UI extension versions must match
+(the plugin folder has plugin-x.y.z.txt, the extension folder has extension-x.y.z.txt).
+The last number may differ: it only changes for a fix to one part.
+If the first two numbers differ, update the older part.

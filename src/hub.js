@@ -11,6 +11,7 @@ import {
 } from './constants.js';
 import { log } from './log.js';
 import { diffChat, diffSize } from './diff.js';
+import { hashLineInto, hashLines, runFingerprint } from './fingerprint.js';
 import { captureOrigin, loopbackPost, readBody, copyHeaders } from './loopback.js';
 import { Store } from './store.js';
 import { Watchers } from './watcher.js';
@@ -128,6 +129,48 @@ function chatListInfo(lines, filePath) {
     }
     return info;
 }
+
+/**
+ * How long the model thought, the way SillyTavern counts it: from the request until the reply text started.
+ * contentStartByte: where the reply text starts in the stream (null: it thought until the end; missing or
+ * negative: unknown). Uses the
+ * arrival time the plugin recorded for that part of the stream; null if it can't tell.
+ */
+function thinkingDuration(stream, contentStartByte) {
+    // Not sent (an older extension): unknown.
+    if (!stream || !stream.chunkTimes?.length || contentStartByte === undefined) return null;
+    let at;
+    if (contentStartByte === null) {
+        if (stream.truncated) return null;
+        at = stream.chunkTimes[stream.chunkTimes.length - 1];
+    } else {
+        const offset = Number(contentStartByte);
+        if (!Number.isSafeInteger(offset) || offset < 0 || offset >= stream.bytes) return null;
+        let lo = 0;
+        let hi = stream.chunkEnds.length - 1;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (stream.chunkEnds[mid] > offset) hi = mid;
+            else lo = mid + 1;
+        }
+        at = stream.chunkTimes[lo];
+    }
+    return Math.max(0, Math.round(at - stream.createdAt));
+}
+
+/** Updates per-line hashes for a chat change described by diffChat, hashing only the new lines. */
+function spliceHashes(old, lines, diff) {
+    const inserted = hashLines(diff.insert);
+    const at = diff.start + 1;
+    const ha = old.ha.slice(0, at).concat(inserted.ha, old.ha.slice(at + diff.deleteCount));
+    const hb = old.hb.slice(0, at).concat(inserted.hb, old.hb.slice(at + diff.deleteCount));
+    if (diff.header && lines.length) hashLineInto(lines[0], ha, hb, 0);
+    if (ha.length !== lines.length) return null;
+    return { for: lines, ha, hb };
+}
+
+/** What this plugin version supports beyond protocol 2; sent in /info and the welcome message. */
+export const FEATURES = ['ws', 'sse', 'generate-proxy', 'save-proxy', 'orphan-commit', 'watcher', 'inc-save'];
 
 const MAX_TICKETS = 500;
 const MAX_SSE_BACKLOG = 4 * 1024 * 1024;
@@ -489,6 +532,7 @@ export class Hub {
             resumed,
             protocol: PROTOCOL,
             version: VERSION,
+            features: FEATURES,
         });
 
         if (resumed && client.room) {
@@ -590,9 +634,27 @@ export class Hub {
     #ensureCache(room) {
         if (!room.cache) {
             room.cache = readChatLines(room.filePath);
+            this.#fileSize(room, true);
             this.#trimCaches();
         }
         return room.cache;
+    }
+
+    /** Per-line fingerprint hashes of the room's cached lines (memoised per cache array). */
+    #hashesFor(room, cache) {
+        if (room.hashes?.for !== cache) {
+            const { ha, hb } = hashLines(cache);
+            room.hashes = { for: cache, ha, hb };
+        }
+        return room.hashes;
+    }
+
+    /** The chat file's size in bytes as last seen, or null if it can't be read. */
+    #fileSize(room, refresh = false) {
+        if (refresh || room.fileSize === undefined) {
+            try { room.fileSize = fs.statSync(room.filePath).size; } catch { room.fileSize = null; }
+        }
+        return room.fileSize;
     }
 
     /** Approximate size of a room's cached chat in characters (memoised per cache array). */
@@ -678,6 +740,7 @@ export class Hub {
                 rev: room.rev,
                 epoch: this.epoch,
                 count: Math.max(cache.length - 1, 0),
+                size: this.#fileSize(room),
                 op: this.#opInfo(room.op),
                 live: room.op?.live ?? null,
                 members: room.members.size,
@@ -1098,6 +1161,9 @@ export class Hub {
             meta,
             chunks: [],
             bytes: 0,
+            /** For each buffered chunk: the byte offset where it ends and when it arrived (for thinking times). */
+            chunkEnds: [],
+            chunkTimes: [],
             truncated: false,
             done: false,
             endReason: null,
@@ -1185,6 +1251,8 @@ export class Hub {
         if (stream.bytes + chunk.length <= STREAM_BUFFER_CAP) {
             stream.chunks.push(chunk);
             stream.bytes += chunk.length;
+            stream.chunkEnds.push(stream.bytes);
+            stream.chunkTimes.push(now());
         } else {
             stream.truncated = true;
         }
@@ -1390,6 +1458,8 @@ export class Hub {
             begin: task.begin,
             relay,
             live: !!(stream && !stream.done),
+            // How long ago the reply was requested, so the tab can time the thinking like SillyTavern does.
+            streamAgeMs: stream ? Math.max(0, now() - stream.createdAt) : null,
         });
         clearTimeout(task.claimTimer);
         task.claimTimer = setTimeout(() => {
@@ -1464,7 +1534,7 @@ export class Hub {
      */
     async handleCommit(req, res) {
         const handle = req.user.profile.handle;
-        const { taskId, mes, reasoning, tabId } = req.body ?? {};
+        const { taskId, mes, reasoning, tabId, contentStartByte, thinkingMs } = req.body ?? {};
         const task = this.tasks.get(String(taskId || ''));
         if (!task || task.handle !== handle) return res.status(404).json({ error: 'lts-no-task' });
         const op = this.ops.get(task.opId);
@@ -1509,7 +1579,19 @@ export class Hub {
             const isContinue = (begin?.type || task.meta?.type) === 'continue';
             message.mes = isContinue ? `${message.mes ?? ''}${text}` : text;
             message.extra = { ...(message.extra || {}) };
-            if (reasoningText) message.extra.reasoning = reasoningText;
+            if (!isContinue) {
+                // A new reply or swipe: thinking (and its time) copied from the swipe being replaced isn't this reply's.
+                delete message.extra.reasoning;
+                delete message.extra.reasoning_duration;
+                delete message.extra.reasoning_type;
+                delete message.extra.reasoning_display_text;
+            }
+            if (reasoningText) {
+                message.extra.reasoning = reasoningText;
+                const duration = thinkingDuration(task.streamId ? this.streams.get(task.streamId) : null, contentStartByte)
+                    ?? (Number.isFinite(Number(thinkingMs)) && Number(thinkingMs) >= 0 && thinkingMs !== null ? Math.round(Number(thinkingMs)) : null);
+                if (duration !== null) message.extra.reasoning_duration = duration;
+            }
             if (Array.isArray(message.swipes) && Number.isInteger(message.swipe_id)) {
                 message.swipes[message.swipe_id] = message.mes;
                 if (Array.isArray(message.swipe_info) && message.swipe_info[message.swipe_id]) {
@@ -1583,11 +1665,23 @@ export class Hub {
         const target = String(req.get('x-lts-target') || '');
         if (!SAVE_TARGETS.has(target)) return res.status(400).json({ error: 'lts-bad-target' });
         const body = req.body ?? {};
-        if (!Array.isArray(body.chat)) return res.status(400).json({ error: 'The request\'s body.chat is not an array.' });
+        const incremental = body.lts_inc === 1;
+        let meta;
+        if (incremental) {
+            meta = body.meta;
+            const fp = body.fp;
+            if (!meta || typeof meta !== 'object' || Array.isArray(meta) || Object.hasOwn(meta, 'chat') || !Array.isArray(body.ops)
+                || !Array.isArray(fp) || fp.length !== 2 || !Number.isSafeInteger(body.count) || body.count < 0) {
+                return res.status(400).json({ error: 'lts-inc-bad' });
+            }
+        } else {
+            if (!Array.isArray(body.chat)) return res.status(400).json({ error: 'The request\'s body.chat is not an array.' });
+            meta = { ...body, chat: undefined };
+        }
 
         const spec = target === '/api/chats/group/save'
-            ? normalizeSpec({ type: 'g', id: body.id })
-            : normalizeSpec({ type: 'c', avatar: body.avatar_url, file: body.file_name });
+            ? normalizeSpec({ type: 'g', id: meta.id })
+            : normalizeSpec({ type: 'c', avatar: meta.avatar_url, file: meta.file_name });
         if (!spec) return res.status(400).json({ error: 'lts-bad-room' });
 
         const handle = req.user.profile.handle;
@@ -1605,11 +1699,23 @@ export class Hub {
             const tQueued = performance.now();
             const cache = this.#ensureCache(room);
             const tCache = performance.now();
-            const lines = body.chat.map(m => JSON.stringify(m));
-            if (lines.some(line => typeof line !== 'string')) return { status: 400, json: { error: 'lts-bad-chat' } };
+            let lines;
+            let hashes = null;
+            if (incremental) {
+                const built = this.#applyOps(room, cache, body);
+                if (built.error) {
+                    log.debug(`incremental save ${room.local} refused: ${built.error}`);
+                    return { status: 422, json: { error: 'lts-inc-mismatch', reason: built.error } };
+                }
+                lines = built.lines;
+                hashes = built.hashes;
+            } else {
+                lines = body.chat.map(m => JSON.stringify(m));
+                if (lines.some(line => typeof line !== 'string')) return { status: 400, json: { error: 'lts-bad-chat' } };
+            }
             const tLines = performance.now();
             const diff = diffChat(cache, lines);
-            log.debug(`save ${room.local}: ${lines.length} lines, queue ${(tQueued - t0).toFixed(0)}ms, cache ${(tCache - tQueued).toFixed(0)}ms, stringify ${(tLines - tCache).toFixed(0)}ms, diff ${(performance.now() - tLines).toFixed(0)}ms`);
+            log.debug(`save ${room.local}${incremental ? ' (incremental)' : ''}: ${lines.length} lines, queue ${(tQueued - t0).toFixed(0)}ms, cache ${(tCache - tQueued).toFixed(0)}ms, ${incremental ? 'apply' : 'stringify'} ${(tLines - tCache).toFixed(0)}ms, diff ${(performance.now() - tLines).toFixed(0)}ms`);
             if (!diff.noop) {
                 const op = room.op;
                 if (op && (op.owner !== tab || op.orphaned || op.pendingCommit)) {
@@ -1620,19 +1726,65 @@ export class Hub {
                 }
             }
             const tBody = performance.now();
-            const rest = JSON.stringify({ ...body, chat: undefined });
+            const rest = JSON.stringify(meta);
             const forward = (rest === '{}' ? '{' : rest.slice(0, -1) + ',') + `"chat":[${lines.join(',')}]}`;
             const tForward = performance.now();
-            const write = await this.#writeChat(room, lines, origin, target, forward, tab, diff);
+            const write = await this.#writeChat(room, lines, origin, target, forward, tab, diff, hashes);
             log.debug(`save ${room.local}: build body ${(tForward - tBody).toFixed(0)}ms, upstream+broadcast ${(performance.now() - tForward).toFixed(0)}ms`);
             return { status: write.status, text: write.text, headers: write.headers };
         });
 
         res.setHeader('X-LTS-Rev', String(room.rev));
         res.setHeader('X-LTS-Room', encodeURIComponent(room.local));
+        if (room.fileSize !== undefined && room.fileSize !== null) res.setHeader('X-LTS-Size', String(room.fileSize));
         if (result.json) return res.status(result.status).json(result.json);
         if (result.headers?.['content-type']) res.setHeader('Content-Type', result.headers['content-type']);
         return res.status(result.status).send(result.text);
+    }
+
+    /**
+     * Rebuilds a chat from an incremental save: keep runs of cached lines (checked by fingerprint), drop lines,
+     * add new ones. The result must match the tab's fingerprint of the whole chat, or nothing is saved.
+     * @returns {{ lines: string[], hashes: { ha: number[], hb: number[] } } | { error: string }}
+     */
+    #applyOps(room, cache, body) {
+        const { ha, hb } = this.#hashesFor(room, cache);
+        const lines = [];
+        const na = [];
+        const nb = [];
+        let i = 0;
+        for (const op of body.ops) {
+            if (!Array.isArray(op)) return { error: 'bad-op' };
+            const kind = op[0];
+            if (kind === 'k' || kind === 'd') {
+                const n = op[1];
+                if (!Number.isSafeInteger(n) || n < 1 || i + n > cache.length) return { error: `${kind}-range` };
+                if (kind === 'k') {
+                    const [a, b] = runFingerprint(ha, hb, i, i + n);
+                    if (a !== op[2] || b !== op[3]) return { error: 'keep-fingerprint' };
+                    for (let j = i; j < i + n; j++) {
+                        lines.push(cache[j]);
+                        na.push(ha[j]);
+                        nb.push(hb[j]);
+                    }
+                }
+                i += n;
+            } else if (kind === 'a') {
+                for (let j = 1; j < op.length; j++) {
+                    const line = JSON.stringify(op[j]);
+                    if (typeof line !== 'string') return { error: 'bad-line' };
+                    hashLineInto(line, na, nb, lines.length);
+                    lines.push(line);
+                }
+            } else {
+                return { error: 'bad-op' };
+            }
+        }
+        if (i !== cache.length) return { error: 'incomplete' };
+        if (lines.length !== body.count) return { error: 'count' };
+        const [fa, fb] = runFingerprint(na, nb, 0, lines.length);
+        if (fa !== body.fp[0] || fb !== body.fp[1]) return { error: 'final-fingerprint' };
+        return { lines, hashes: { ha: na, hb: nb } };
     }
 
     /**
@@ -1656,7 +1808,7 @@ export class Hub {
      * Forwards a chat save to the core route and, on success, broadcasts the change.
      * Must run inside the room queue.
      */
-    async #writeChat(room, lines, origin, target, body, originClient, precomputedDiff = null) {
+    async #writeChat(room, lines, origin, target, body, originClient, precomputedDiff = null, hashes = null) {
         if (this.#loopbackIsBlocked()) {
             return { status: 503, text: JSON.stringify({ error: 'lts-loopback-blocked' }), headers: { 'content-type': 'application/json' } };
         }
@@ -1675,8 +1827,11 @@ export class Hub {
             return { status: 503, text: JSON.stringify({ error: 'lts-loopback-blocked' }), headers: { 'content-type': 'application/json' } };
         }
         if (status >= 200 && status < 300) {
+            const old = room.hashes?.for === room.cache ? room.hashes : null;
+            room.hashes = hashes ? { for: lines, ...hashes } : old ? spliceHashes(old, lines, diff) : null;
             room.cache = lines;
             room.ownFileKey = fileKey(room.filePath);
+            this.#fileSize(room, true);
             if (!diff.noop) {
                 room.rev++;
                 this.#recordRev(room, originClient?.tabId ?? null);
@@ -1707,6 +1862,7 @@ export class Hub {
             start: diff.start,
             deleteCount: diff.deleteCount,
             items: diff.insert,
+            size: room.fileSize ?? null,
         }, originClient);
         this.#adjustLocks(room, diff);
     }
@@ -1735,6 +1891,7 @@ export class Hub {
             if (cache && cache.length === fresh.length && cache.every((line, i) => line === fresh[i])) return; // our own write
             room.cache = fresh;
             room.ownFileKey = fileKey(room.filePath);
+            this.#fileSize(room, true);
             room.rev++;
             this.#recordRev(room, null);
             log.debug(`external change detected for ${room.local}`);

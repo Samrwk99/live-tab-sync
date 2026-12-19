@@ -214,6 +214,7 @@ Tested with chats of 10,000 messages (12 MB) and 30,000 messages (36 MB): both t
 - The regex scripts editor list in another tab updates the next time it's opened. The scripts themselves apply immediately.
 
 ## Changelog
+- **1.4.4 (extension only; works with plugin 1.4.0, which is unchanged):** Fix for "Close chat in all other tabs". When a tab that was generating is told to close its chat, it skips saving the half-finished reply, because the plugin saves the whole reply. In 1.4.3, that skip covered every chat save from the tab for a few seconds after the close, so a message sent in another chat straight away could be lost. It now covers only the chat being closed, and only while it closes.
 - **1.4.3 (extension only; works with plugin 1.4.0, which is unchanged):** Editing, group chains, background tabs, and a new button.
   - **Editing the same message in two tabs** is no longer blocked. The "Being edited in another tab" label stays on the message, but its edit, delete and swipe buttons work. The first save wins: other open edits of that message close and offer their typed text back. Opening an edit on a message that's already open elsewhere shows a short notice.
   - **New setting, "Continue group chains automatically"** (off by default): if the tab that started a group's replies closes mid-chain, another tab lets the remaining members reply without the button.

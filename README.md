@@ -138,6 +138,11 @@ You can also untick **Enabled** in the extension settings, or disable the extens
   - A **new message** in a listed chat updates its preview, message count, date and size in place. Nothing moves to the top.
   - Chats not already in a list are not added (they appear the next time the list is opened).
   - Characters and groups: edits, favourites and renames update the entry in place; a deleted one disappears and the next entry (also from the next page) moves up; a new one is added at the end of the list.
+  - The page counter ("1-50 .. 120") and the next-page button follow along.
+  - If a search or tag filter is active, a new character is only added when it matches the filter.
+  - The group editor's two lists (the group's members, and characters you can add) work the same way. A member added or removed in another tab moves between the two lists.
+  - The character picker in open World Info entries ("Filter to Characters or Tags") gains, renames and drops characters the same way.
+- **Renames carry their data along in every tab.** When a chat is renamed elsewhere, its pin (welcome screen) moves to the new name. When a character is renamed, its tags, extra lorebooks, character Author's Note, attachments, gallery folder and "assistant" choice move to the new name too. That way, a later settings save from another tab doesn't put the old names back.
 - **Personas** (name, description, avatar) and **global regex scripts** created, edited or deleted in one tab appear in all others. These live inside `settings.json`, so in vanilla another tab's next settings save would silently undo them. Live Tab Sync pushes them to every tab first, so nothing is lost. Each tab keeps its own selected persona.
 - **Settings stay global and last-save-wins, exactly like vanilla.** The exception is a small list of live keys: by default the **default Author's Note settings and character notes, personas and global regex scripts**. These are pushed to other tabs immediately, so a stale tab doesn't revert them on its next settings save.
 - Changes made outside the browser (another tool, a tab without the extension, manual edits) are picked up by a file watcher. Affected tabs reload the chat.
@@ -207,7 +212,25 @@ Tested with chats of 10,000 messages (12 MB) and 30,000 messages (36 MB): both t
 - The regex scripts editor list in another tab updates the next time it's opened. The scripts themselves apply immediately.
 
 ## Changelog
-- **1.4.1 (extension only; works with plugin 1.4.0):** Version-mismatch warning. Versions now follow one rule: the first two numbers of the plugin and extension must match, and the last number can differ because it changes for a fix to one part only. If the first two numbers differ, every page load shows a red warning, and the extension's status line shows both versions; sync keeps running. The extension's settings now link to its repository.
+- **1.4.2 (extension only; works with plugin 1.4.0, which is unchanged):** Five list inconsistencies fixed.
+  - **Pins:** a pinned chat renamed in another tab stays pinned here under its new name. Before, the pin was lost until reload.
+  - **Character renames:** tags, extra lorebooks, the character Author's Note, attachments, the gallery folder and the "assistant" choice now move to the new name in every tab. Before, other tabs showed no tags for the renamed character, and a settings save from one of them could put the old names back.
+  - **Character list page counter:** the counter and the next-page button now update when an entry is added or removed. A page left empty steps back one page.
+  - **Group editor:** its member and "add members" lists now update in place for new, renamed, edited and deleted characters, and when members are added or removed in another tab. Open World Info character pickers update too.
+  - **Active search or tag filter:** a new character from another tab appears only if it matches the filter. Before, it never appeared until the filter changed.
+- **1.4.1 (extension only; works with plugin 1.4.0, which is unchanged):** Version-mismatch warning.
+  - **Version rule:** the first two numbers of the plugin and extension versions must match (1.4.x with 1.4.x). The last number can differ, because it only goes up for a fix to one part.
+  - **New `src/version-check.js`:** compares the plugin's version with the extension's own. It checks when the page loads (from the plugin's `/info`) and on every connect or reconnect (from the plugin's welcome message), so a plugin that changed while a tab was open is caught without a reload.
+  - **When the first two numbers differ:** sync keeps running, and the extension shows:
+    - a red toast on every page load, at most once per load;
+    - the line "Version mismatch: plugin X / extension Y" in its status line in Extensions → Live Tab Sync;
+    - a warning in the browser console.
+  - **Extension sends its version when it connects:** plugin 1.4.0 ignores it, so it changes nothing yet.
+  - **`manifest.json`:**
+    - version 1.4.1;
+    - author `Samrwk99`;
+    - `homePage` set to https://github.com/Samrwk99/live-tab-sync, so SillyTavern's extension manager links to the repository.
+  - **Version file:** the extension's is now `extension-1.4.1.txt` and explains the rule. The plugin stays at 1.4.0 with `plugin-1.4.0.txt`.
 - **1.4.0:** Lists update in place. The welcome screen's recent chats, the past-chats popup and the character/group list now change instantly when another tab renames, deletes, edits or adds something, or sends a message: names and previews change where they are, deleted entries close the gap, new characters and groups go at the end, and nothing is re-sorted or redrawn. Both folders also have a version file in their root (`plugin-x.y.z.txt` / `extension-x.y.z.txt`). Before, the character list was redrawn and jumped back to the first page, and the welcome screen didn't update at all.
 - **1.3.7:** Fixes a packaging mistake in the 1.3.4–1.3.6 extension zips: the settings panel file (settings.html) was missing, which stopped the extension from starting, so tabs did not sync at all. The extension zip now contains every file, and a missing or broken settings panel can no longer stop sync from starting.
 - **1.3.6:** If a character was deleted and added back with the same name, changes made to its chats outside a synced tab (other tools, manual edits) were no longer noticed until the server restarted; the chat folder is now watched again.
@@ -226,3 +249,4 @@ Tested with chats of 10,000 messages (12 MB) and 30,000 messages (36 MB): both t
 - Generation: the plugin calls the backend route itself and copies the stream to the owner tab (which parses it exactly as vanilla) and to a buffer. The owner tab relays the parsed text to the other tabs. If the owner disappears, another tab replays the buffer through SillyTavern's own stream parser and the plugin saves the result.
 - A WebSocket at `/api/plugins/live-tab-sync/ws` carries live events. It authenticates with a one-time ticket from a normal authenticated request. If WebSockets are blocked, the same messages travel over Server-Sent Events (`/events`) for updates to the tab and plain POSTs (`/send`) for messages from the tab.
 - Everything is scoped per user handle, so multi-user servers keep users separate.
+- Versions: the extension compares its version with the plugin's on page load and on every reconnect. The first two numbers must match; the last may differ. A protocol number (sent by both) separately decides whether the two can talk at all: if it differs, sync switches off.

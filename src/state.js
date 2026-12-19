@@ -2,7 +2,7 @@ import { st } from './st.js';
 
 export const PLUGIN_BASE = '/api/plugins/live-tab-sync';
 export const PROTOCOL = 2;
-export const VERSION = '1.4.5';
+export const VERSION = '1.5.0';
 export const SETTINGS_KEY = 'liveTabSync';
 
 export const DEFAULT_LIVE_KEYS = [
@@ -53,6 +53,8 @@ export const DEFAULT_SETTINGS = {
     liveKeys: [...DEFAULT_LIVE_KEYS],
     showStatus: true,
     debug: false,
+    /** Chats larger than this many MB are saved incrementally. 0: always; negative: never. */
+    incSaveThresholdMB: 0,
 };
 
 /** Mutable runtime state shared by all modules. */
@@ -72,6 +74,8 @@ export const state = {
     live: null,
     replaying: false,
     lastResyncAt: 0,
+    /** Features the server plugin reported (from /info and the welcome message). */
+    features: [],
 };
 
 export function settings() {

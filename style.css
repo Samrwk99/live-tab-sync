@@ -116,3 +116,11 @@ body.lts-spectating #send_textarea {
 .lts-actions .menu_button {
     width: fit-content;
 }
+
+.lts-settings .lts-field-error {
+    color: var(--warning, #e0a030);
+}
+
+.lts-settings .lts-field-error:empty {
+    display: none;
+}

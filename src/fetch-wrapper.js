@@ -4,6 +4,7 @@ import { consumeArm, deniedGeneration, generationMeta, recoverFromDenial } from 
 import { resync } from './room.js';
 import { observe } from './entities.js';
 import { confirmSaved } from './editing.js';
+import * as inc from './inc-save.js';
 
 const GENERATE_TARGETS = new Set([
     '/api/backends/chat-completions/generate',
@@ -108,48 +109,109 @@ async function proxyBroken(res) {
 }
 
 /** The chat file a save request is for (without .jsonl), or null if it can't be read. */
-function saveTargetFile(path, init) {
-    try {
-        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
-        if (!body) return null;
-        const name = path.includes('/group/') ? body.id : body.file_name;
-        return name === undefined || name === null ? null : String(name).replace(/\.jsonl$/, '');
-    } catch {
-        return null;
-    }
+function saveTargetFile(path, meta) {
+    const name = path.includes('/group/') ? meta?.id : meta?.file_name;
+    return name === undefined || name === null ? null : String(name).replace(/\.jsonl$/, '');
 }
 
-async function handleSave(path, input, init) {
+// Chat saves from this tab are sent one at a time, so each is compared with the chat as the previous one left it.
+let saveChain = Promise.resolve();
+const SAVE_WAIT_MS = 30_000;
+
+function handleSave(path, input, init) {
+    const previous = saveChain;
+    const run = (async () => {
+        await Promise.race([previous.catch(() => {}), new Promise(resolve => setTimeout(resolve, SAVE_WAIT_MS))]);
+        return doSave(path, input, init);
+    })();
+    saveChain = run.catch(() => {});
+    return run;
+}
+
+async function doSave(path, input, init) {
+    const text = await inc.requestText(init);
+    const loc = text === null ? null : inc.locateChat(text);
     // The chat was closed from another tab while this tab was generating: SillyTavern saves the half-finished
     // reply as it stops, but the plugin is finishing and saving the whole reply, so that save is skipped.
     // Only saves of that one chat are skipped, and only while it is being closed.
     const skip = state.detachedSave;
-    if (skip && Date.now() < skip.until && saveTargetFile(path, init) === skip.file) {
+    if (skip && Date.now() < skip.until && saveTargetFile(path, loc?.meta) === skip.file) {
         log.debug('skipped saving a reply that continues without this tab', skip.file);
         return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
-    if (!state.connected) return originalFetch(input, init);
+    if (!state.connected) {
+        if (loc) inc.dropCopy(inc.keyFor(path, loc.meta));
+        return originalFetch(input, init);
+    }
     const room = state.room;
-    const routed = withHeaders(init, {
+    const ltsHeaders = {
         'X-LTS-Target': path,
         'X-LTS-Tab': state.tabId,
         'X-LTS-Room-Hint': room?.joined ? encodeURIComponent(room.local) : '',
         'X-LTS-Rev': room?.joined ? room.rev : '',
-    });
-    let res;
-    try {
-        res = await originalFetch(`${PLUGIN_BASE}/proxy/save`, routed);
-    } catch (error) {
-        log.warn('proxy save failed, falling back to direct save', error);
-        return originalFetch(input, init);
+    };
+    let plan = { key: null, final: null, body: null };
+    if (loc) {
+        try {
+            plan = inc.planSave(path, text, loc);
+        } catch (error) {
+            log.debug('incremental save planning failed', error);
+        }
     }
-    if (await proxyBroken(res)) {
-        // Saving a chat sends the whole chat, so repeating it directly is safe and keeps the user's work.
-        log.warn('proxy save unavailable; saving directly', res.status);
-        return originalFetch(input, init);
+
+    let res = null;
+    if (plan.body) {
+        const headers = new Headers(init?.headers ?? {});
+        headers.delete('Content-Encoding');
+        headers.set('Content-Type', 'application/json');
+        for (const [key, value] of Object.entries(ltsHeaders)) headers.set(key, String(value));
+        headers.set('X-LTS-Inc', '1');
+        try {
+            res = await originalFetch(`${PLUGIN_BASE}/proxy/save`, { method: 'POST', headers, body: plan.body, cache: 'no-cache', signal: init?.signal });
+        } catch (error) {
+            if (error?.name === 'AbortError') throw error;
+            log.debug('incremental save failed to send; sending the full chat', error);
+            res = null;
+        }
+        if (res && (res.status === 422 || res.status === 400 || res.status === 404)) {
+            let error = {};
+            try { error = await res.clone().json(); } catch { /* ignore */ }
+            const code = String(error?.error || '');
+            if (res.status === 422 || code.startsWith('lts-inc') || res.status === 404 || code.includes('body.chat')) {
+                log.debug('incremental save refused; sending the full chat', res.status, code, error?.reason ?? '');
+                if (res.status !== 422) state.features = (state.features ?? []).filter(f => f !== 'inc-save');
+                inc.stats.refused++;
+                inc.stats.lastReason = String(error?.reason || code || res.status);
+                res = null;
+            }
+        } else if (res && await proxyBroken(res)) {
+            res = null;
+        }
+        if (res) inc.stats.incremental++;
     }
+
+    if (!res) {
+        inc.stats.full++;
+        if (!plan.body) inc.stats.lastReason = plan.reason ?? (plan.key && !inc.hasCopy(plan.key) ? 'no-copy' : 'no-match');
+        const routed = withHeaders(init, ltsHeaders);
+        try {
+            res = await originalFetch(`${PLUGIN_BASE}/proxy/save`, routed);
+        } catch (error) {
+            log.warn('proxy save failed, falling back to direct save', error);
+            if (plan.key) inc.dropCopy(plan.key);
+            return originalFetch(input, init);
+        }
+        if (await proxyBroken(res)) {
+            // Saving a chat sends the whole chat, so repeating it directly is safe and keeps the user's work.
+            log.warn('proxy save unavailable; saving directly', res.status);
+            if (plan.key) inc.dropCopy(plan.key);
+            return originalFetch(input, init);
+        }
+    }
+
     const revHeader = res.headers.get('X-LTS-Rev');
     const roomHeader = res.headers.get('X-LTS-Room');
+    const sizeHeader = res.headers.get('X-LTS-Size');
     if (res.status === 409) {
         let error = {};
         try { error = await res.clone().json(); } catch { /* ignore */ }
@@ -163,10 +225,28 @@ async function handleSave(path, input, init) {
             return synthetic(200, { ok: true });
         }
     }
-    if (res.ok && revHeader !== null && room && roomHeader === encodeURIComponent(room.local)) {
+    const sameRoom = room && roomHeader === encodeURIComponent(room.local);
+    if (res.ok && revHeader !== null && sameRoom) {
         room.rev = Number(revHeader);
     }
+    if (res.ok && sizeHeader !== null && sameRoom) room.size = Number(sizeHeader);
+    if (res.ok) inc.saved(plan.key, plan.final, text, loc);
+    else if (plan.key) inc.dropCopy(plan.key);
     if (res.ok && roomHeader) confirmSaved(decodeURIComponent(roomHeader));
+    return res;
+}
+
+const DOWNLOAD_TARGETS = new Set(['/api/chats/get', '/api/chats/group/get']);
+
+/** SillyTavern downloading a chat (opening or reloading it): keep a copy for incremental saves. */
+async function handleDownload(path, input, init) {
+    const res = await originalFetch(input, init);
+    if (res.ok && state.connected) {
+        const body = init?.body;
+        res.clone().text()
+            .then(text => inc.onChatDownloaded(path, body, text))
+            .catch(error => log.debug('chat copy failed', error));
+    }
     return res;
 }
 
@@ -185,6 +265,7 @@ export function installFetchWrapper() {
         try {
             if (GENERATE_TARGETS.has(path)) return await handleGenerate(path, input, init);
             if (SAVE_TARGETS.has(path)) return await handleSave(path, input, init);
+            if (DOWNLOAD_TARGETS.has(path)) return await handleDownload(path, input, init);
         } catch (error) {
             if (error?.name === 'AbortError') throw error;
             log.warn('wrapper error; using original fetch', error);

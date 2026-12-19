@@ -61,6 +61,18 @@
                 <input type="checkbox" data-lts-setting="debug">
                 <span>Debug logging in the browser console</span>
             </label>
+
+            <!-- ADVANCED (threshold for incremental saves) START: this block can be commented out; the saved value, or the default 0, still applies. -->
+            <div class="lts-advanced" data-lts="advanced">
+                <h4>Advanced</h4>
+                <label>
+                    <span>Send only the changes when saving chats larger than (MB)</span>
+                    <input type="text" inputmode="decimal" autocomplete="off" class="text_pole" data-lts-setting="incSaveThresholdMB" data-lts-kind="decimal">
+                </label>
+                <small class="lts-field-error" data-lts="threshold-error"></small>
+                <small>0 (default): always. A negative number: never, every save sends the whole chat. Press Enter or leave the field to apply.</small>
+            </div>
+            <!-- ADVANCED END -->
         </div>
     </div>
 </div>

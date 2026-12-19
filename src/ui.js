@@ -1,6 +1,7 @@
 import { script } from './st.js';
 import { state, settings, SPECTATOR_EVENTS, TIERS, VERSION, DEFAULT_SETTINGS, log } from './state.js';
 import { mirrorOwnSettings } from './settings-mirror.js';
+import { onThresholdChanged } from './inc-save.js';
 import { getRole } from './api.js';
 
 let root = null;
@@ -34,9 +35,11 @@ function bindSettings() {
             .then(m => m.closeChatsInOtherTabs())
             .catch(error => log.warn('close chats in other tabs failed', error));
     });
+    bindDecimalFields();
     for (const el of root.querySelectorAll('[data-lts-setting]')) {
         const key = el.getAttribute('data-lts-setting');
         fillField(el);
+        if (el.getAttribute('data-lts-kind') === 'decimal') continue;
         el.addEventListener(el.tagName === 'TEXTAREA' ? 'change' : 'input', () => {
             if (applyingRemote) return;
             const s = settings();
@@ -67,15 +70,77 @@ function clampNumber(el) {
 function fillField(el) {
     const key = el.getAttribute('data-lts-setting');
     const s = settings();
-    if (el.type === 'checkbox') el.checked = !!s[key];
+    if (el.getAttribute('data-lts-kind') === 'decimal') {
+        el.value = formatDecimal(s[key]);
+        showDecimalError(el, '');
+    } else if (el.type === 'checkbox') el.checked = !!s[key];
     else if (key === 'liveKeys') el.value = (s.liveKeys ?? []).join('\n');
     else el.value = s[key] ?? '';
 }
 
 /** UI side effects of a setting changing, here or in another tab. */
+// ------------------------------------------------------------------ ADVANCED: decimal fields START
+// Used by the incremental-save threshold in the "Advanced" part of settings.html. If that part is commented
+// out, this code finds no field and does nothing; the saved value or the default still applies.
+
+/** Reads a number typed by the user: integers or decimals, "," or "." as the decimal mark. Empty means 0. */
+export function parseDecimal(text) {
+    const value = String(text ?? '').trim();
+    if (value === '') return 0;
+    const normal = value.replace(',', '.');
+    if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(normal)) return null;
+    const n = Number(normal);
+    if (!Number.isFinite(n)) return null;
+    return n === 0 ? 0 : n;
+}
+
+export function formatDecimal(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n === 0) return '0';
+    return String(n);
+}
+
+function showDecimalError(el, message) {
+    const error = el.closest('[data-lts="advanced"]')?.querySelector('[data-lts="threshold-error"]');
+    if (error) error.textContent = message;
+}
+
+function bindDecimalFields() {
+    for (const el of root.querySelectorAll('[data-lts-kind="decimal"]')) {
+        const key = el.getAttribute('data-lts-setting');
+        const apply = () => {
+            if (applyingRemote) return;
+            const s = settings();
+            const value = parseDecimal(el.value);
+            if (value === null) {
+                showDecimalError(el, `"${el.value.trim()}" isn't a number. Use a whole number or a decimal, for example 2 or 0.5. The value stays ${formatDecimal(s[key])}.`);
+                el.value = formatDecimal(s[key]);
+                return;
+            }
+            showDecimalError(el, '');
+            el.value = formatDecimal(value);
+            if (Object.is(Number(s[key]), value)) return;
+            s[key] = value;
+            afterSettingChange([key]);
+            mirrorOwnSettings();
+            script.saveSettingsDebounced();
+        };
+        el.addEventListener('change', apply);
+        el.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                apply();
+            }
+        });
+        el.addEventListener('input', () => showDecimalError(el, ''));
+    }
+}
+// ------------------------------------------------------------------ ADVANCED: decimal fields END
+
 function afterSettingChange(keys) {
     if (keys.includes('spectatorTier') || keys.includes('spectatorEvents')) renderEventGrid();
     if (keys.some(k => k === 'showStatus' || k === 'enabled')) updateStatus();
+    if (keys.includes('incSaveThresholdMB')) onThresholdChanged();
 }
 
 let applyingRemote = false;

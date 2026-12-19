@@ -4,6 +4,7 @@ import * as socket from './socket.js';
 import { emitSpectator, fire } from './api.js';
 import { refreshAuthorsNoteUi } from './entities.js';
 import { beforePatch, afterPatch, afterReload, applyOfflineEdits, setFlushHook } from './editing.js';
+import * as inc from './inc-save.js';
 
 let pendingJoinCheck = false;
 let renderScheduled = false;
@@ -44,6 +45,7 @@ socket.on('joined', async (msg) => {
     if (resyncRunning) return;
     room.joined = true;
     room.rev = msg.rev;
+    if (typeof msg.size === 'number') room.size = msg.size;
     room.members = msg.members;
     room.busy = msg.op && msg.op.ownerTab !== state.tabId ? msg.op : null;
     if (msg.op && msg.op.ownerTab === state.tabId && !state.op) {
@@ -339,6 +341,8 @@ socket.on('chat.patch', async (msg) => {
     const removedMessages = chat.slice(start, start + msg.deleteCount);
     chat.splice(start, msg.deleteCount, ...items);
     room.rev = msg.rev;
+    if (typeof msg.size === 'number') room.size = msg.size;
+    inc.onPatch(room.local, msg);
 
     if (msg.header) {
         try {

@@ -101,6 +101,7 @@ function handleMessage(msg) {
         state.epoch = msg.epoch;
         state.connected = true;
         if (msg.version) checkPluginVersion(String(msg.version));
+        if (Array.isArray(msg.features)) state.features = msg.features.map(String);
         state.transport = conn?.kind ?? 'ws';
         backoff = 1000;
         wsFailures = 0;

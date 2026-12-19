@@ -64,6 +64,7 @@ async function boot() {
         return;
     }
     checkPluginVersion(probe.info.version);
+    state.features = Array.isArray(probe.info.features) ? probe.info.features.map(String) : [];
 
     installFetchWrapper();
     installOwnerListeners();

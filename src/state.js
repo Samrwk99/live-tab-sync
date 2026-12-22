@@ -2,7 +2,7 @@ import { st } from './st.js';
 
 export const PLUGIN_BASE = '/api/plugins/live-tab-sync';
 export const PROTOCOL = 2;
-export const VERSION = '1.5.3';
+export const VERSION = '1.5.4';
 export const SETTINGS_KEY = 'liveTabSync';
 
 export const DEFAULT_LIVE_KEYS = [

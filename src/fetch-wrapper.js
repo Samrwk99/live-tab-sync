@@ -24,6 +24,7 @@ const OBSERVED = new Set([
     '/api/quick-replies/save', '/api/quick-replies/delete',
     '/api/settings/save',
     '/api/avatars/upload', '/api/avatars/delete',
+    '/api/backgrounds/upload', '/api/backgrounds/delete', '/api/backgrounds/rename',
 ]);
 
 let installed = false;

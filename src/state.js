@@ -2,7 +2,7 @@ import { st } from './st.js';
 
 export const PLUGIN_BASE = '/api/plugins/live-tab-sync';
 export const PROTOCOL = 2;
-export const VERSION = '1.5.2';
+export const VERSION = '1.5.3';
 export const SETTINGS_KEY = 'liveTabSync';
 
 export const DEFAULT_LIVE_KEYS = [
@@ -17,10 +17,14 @@ export const DEFAULT_LIVE_KEYS = [
     'power_user.persona_descriptions',
     'power_user.default_persona',
     'extension_settings.regex',
+    // Data Bank documents (global and per character) and which ones are turned off. Chat documents live in the chat.
+    'extension_settings.attachments',
+    'extension_settings.character_attachments',
+    'extension_settings.disabled_attachments',
 ];
 
 /** Bumped whenever DEFAULT_LIVE_KEYS gains entries, so existing installs pick them up. */
-const LIVE_KEYS_VERSION = 2;
+const LIVE_KEYS_VERSION = 3;
 
 export const SPECTATOR_EVENTS = [
     'STREAM_TOKEN_RECEIVED',

@@ -7,7 +7,7 @@
 // as usual. Every kept run and the whole result carry a 64-bit fingerprint; on any mismatch the plugin refuses
 // and the tab sends the full save straight away, so the file always matches what a full save would write.
 import { state, settings, specKey, log } from './state.js';
-import { hashLineInto, runFingerprint } from './fingerprint.js';
+import { hashLineInto, runFingerprint } from './line-hash.js';
 
 const MIB = 1024 * 1024;
 const MAX_COPIES = 3;

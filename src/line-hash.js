@@ -1,5 +1,7 @@
 // Fingerprints used to check incremental chat saves. The server plugin has an identical copy
-// (src/fingerprint.js); both must stay the same.
+// (src/fingerprint.js); both must stay the same. This file isn't called fingerprint.js because privacy
+// filter lists (EasyPrivacy: uBlock Origin, Brave, AdGuard) block any script with that name, which stopped
+// the whole extension from loading.
 // Each line gets two 32-bit FNV-1a style hashes over its UTF-16 code units (64 bits together).
 // A run of lines is fingerprinted by folding the per-line hashes and the run's length.
 

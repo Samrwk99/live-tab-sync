@@ -1,8 +1,8 @@
-import { script, st, powerUser, reasoning as reasoningModule } from './st.js';
+import { script, st, powerUser, reasoning as reasoningModule, backgrounds } from './st.js';
 import { state, settings, currentSpec, specKey, log, toast, sleep } from './state.js';
 import * as socket from './socket.js';
 import { emitSpectator, fire } from './api.js';
-import { refreshAuthorsNoteUi } from './entities.js';
+import { refreshAuthorsNoteUi, refreshDataBank } from './entities.js';
 import { beforePatch, afterPatch, afterReload, applyOfflineEdits, setFlushHook } from './editing.js';
 import * as inc from './inc-save.js';
 
@@ -391,6 +391,22 @@ async function rerenderChange(start, removed, inserted, oldLength) {
     return ids ?? displayedIds();
 }
 
+/**
+ * Shows the chat's locked background (or the normal one if the lock was removed in another tab), the way
+ * SillyTavern does when it opens a chat.
+ */
+function showChatBackground() {
+    try {
+        const url = st.chatMetadata?.custom_background || backgrounds.background_settings?.url;
+        if (!url) return;
+        $('#bg1').css('background-image', url);
+        const event = script.event_types?.BACKGROUND_CHANGED;
+        if (event) script.eventSource.emit(event, url);
+    } catch (error) {
+        log.debug('showing the chat background failed', error);
+    }
+}
+
 /** The ids of the messages currently drawn in the chat. */
 function displayedIds() {
     return $('#chat .mes').map((_, el) => Number(el.getAttribute('mesid'))).get().filter(Number.isFinite);
@@ -426,8 +442,14 @@ socket.on('chat.patch', async (msg) => {
         try {
             const header = JSON.parse(msg.header);
             if (header?.chat_metadata) {
+                const before = st.chatMetadata ?? {};
+                const oldBackground = before.custom_background;
+                const oldDocuments = JSON.stringify(before.attachments ?? []);
                 script.updateChatMetadata(header.chat_metadata, true);
                 refreshAuthorsNoteUi();
+                const after = st.chatMetadata ?? {};
+                if (after.custom_background !== oldBackground) showChatBackground();
+                if (JSON.stringify(after.attachments ?? []) !== oldDocuments) refreshDataBank();
             }
         } catch { /* ignore */ }
     }

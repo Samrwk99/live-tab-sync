@@ -1,6 +1,6 @@
 // Everything that is not chat messages: lists of characters, groups, chats, presets, World Info and
 // Quick Replies, kick rules, and the small allow-list of live settings keys.
-import { script, st, worldInfo, presetManager, extensions, powerUser } from './st.js';
+import { script, st, worldInfo, presetManager, extensions, powerUser, backgrounds } from './st.js';
 import { state, settings, specKey, log, toast, sleep } from './state.js';
 import * as socket from './socket.js';
 import { fire } from './api.js';
@@ -150,6 +150,10 @@ export async function observe(path, init, res) {
             settingsSaved(body);
             mirrorOwnSettings();
             return sendLiveSettings(body);
+        case '/api/backgrounds/upload':
+        case '/api/backgrounds/delete':
+        case '/api/backgrounds/rename':
+            return notify('backgrounds', 'changed');
         case '/api/avatars/upload':
             return notify('persona', 'saved', { id: data?.path ?? null });
         case '/api/avatars/delete':
@@ -175,44 +179,117 @@ function setPath(root, path, value) {
     obj[keys[keys.length - 1]] = value;
 }
 
-let lastSentLive = '';
+/**
+ * For each live key: the value (as JSON) this tab last sent or received, i.e. what the other tabs have.
+ * Only keys that differ are sent, so a tab that missed a change can't send an old value back for a setting it
+ * didn't change itself.
+ */
+const liveSeen = new Map();
+let liveConnectedBefore = false;
+let liveCatchUpTimer = null;
+
+const liveRoots = () => ({ extension_settings: st.extensionSettings, power_user: powerUser.power_user });
+
+function liveKeys() {
+    return (settings().liveKeys ?? []).filter(key => !isOwnSettingsPath(key));
+}
+
+/** What this tab holds for a live key now (JSON), or undefined. */
+function localLiveJson(key) {
+    const [rootName, ...rest] = key.split('.');
+    const root = liveRoots()[rootName];
+    if (!root || !rest.length) return undefined;
+    const value = getPath(root, rest.join('.'));
+    return value === undefined ? undefined : JSON.stringify(value);
+}
+
+/** Records what this tab started with, so its first save only sends what it changed. */
+export function startLiveSettings() {
+    for (const key of liveKeys()) {
+        const json = localLiveJson(key);
+        if (json !== undefined) liveSeen.set(key, json);
+    }
+    socket.onConnect(() => {
+        if (liveConnectedBefore) {
+            // Changes from other tabs may have been missed while offline: catch up from disk.
+            clearTimeout(liveCatchUpTimer);
+            liveCatchUpTimer = setTimeout(() => { catchUpLiveSettings().catch(error => log.debug('live settings catch-up failed', error)); }, 2500);
+        }
+        liveConnectedBefore = true;
+    });
+}
 
 function sendLiveSettings(body) {
     if (!body || typeof body !== 'object') return;
     const values = {};
-    for (const key of settings().liveKeys ?? []) {
-        // This extension's own settings are mirrored separately (settings-mirror.js).
-        if (isOwnSettingsPath(key)) continue;
+    for (const key of liveKeys()) {
         const value = getPath(body, key);
-        if (value !== undefined) values[key] = value;
+        if (value === undefined) continue;
+        const json = JSON.stringify(value);
+        if (liveSeen.get(key) === json) continue;
+        liveSeen.set(key, json);
+        values[key] = value;
     }
-    const serialized = JSON.stringify(values);
-    if (serialized === lastSentLive || serialized === '{}') return;
-    lastSentLive = serialized;
-    socket.send({ t: 'settings.live', values });
+    if (Object.keys(values).length) socket.send({ t: 'settings.live', values });
 }
 
-socket.on('settings.live', (msg) => {
-    const roots = { extension_settings: st.extensionSettings, power_user: powerUser.power_user };
-    let changed = false;
-    for (const [key, value] of Object.entries(msg.values ?? {})) {
+/** Takes values set in another tab (or saved while this tab was offline). Returns the keys that changed here. */
+function applyLiveValues(values) {
+    const roots = liveRoots();
+    const changed = [];
+    for (const [key, value] of Object.entries(values ?? {})) {
         if (isOwnSettingsPath(key) || !(settings().liveKeys ?? []).includes(key)) continue;
         const [rootName, ...rest] = key.split('.');
         const root = roots[rootName];
-        if (!root || !rest.length) continue;
-        if (JSON.stringify(getPath(root, rest.join('.'))) === JSON.stringify(value)) continue;
+        if (!root || !rest.length || value === undefined) continue;
+        const json = JSON.stringify(value);
+        liveSeen.set(key, json);
+        if (JSON.stringify(getPath(root, rest.join('.'))) === json) continue;
         setPath(root, rest.join('.'), structuredClone(value));
-        changed = true;
+        changed.push(key);
     }
-    if (changed) {
-        lastSentLive = '';
+    if (changed.length) {
         refreshAuthorsNoteUi();
-        if (Object.keys(msg.values ?? {}).some(k => k.startsWith('power_user.persona') || k === 'power_user.default_persona')) {
+        if (changed.some(k => k.startsWith('power_user.persona') || k === 'power_user.default_persona')) {
             debounce('personas', refreshPersonas, 300);
         }
-        fire('settings-live', msg.values);
+        if (changed.some(k => k.includes('attachments'))) refreshDataBank();
     }
+    return changed;
+}
+
+socket.on('settings.live', (msg) => {
+    if (applyLiveValues(msg.values).length) fire('settings-live', msg.values);
 });
+
+/** After a reconnect: take what other tabs saved for the live keys while this tab was offline. */
+async function catchUpLiveSettings() {
+    if (!socket.isOpen()) return;
+    const res = await socket.getOriginalFetch()('/api/settings/get', { method: 'POST', headers: script.getRequestHeaders(), body: '{}' });
+    if (!res.ok) return;
+    const disk = JSON.parse((await res.json())?.settings ?? 'null');
+    if (!disk || typeof disk !== 'object') return;
+    const values = {};
+    for (const key of liveKeys()) {
+        const local = localLiveJson(key);
+        // Changed here and not sent yet: this tab's value is newer than the disk copy.
+        if (local !== liveSeen.get(key)) continue;
+        const value = getPath(disk, key);
+        if (value !== undefined && JSON.stringify(value) !== local) values[key] = value;
+    }
+    const changed = applyLiveValues(values);
+    if (changed.length) {
+        log.debug('live settings caught up from disk:', changed.join(', '));
+        fire('settings-live', values);
+    }
+}
+
+/** Redraws SillyTavern's Data Bank window if it's open (it redraws when its search box changes). */
+export function refreshDataBank() {
+    for (const input of document.querySelectorAll('.attachmentSearch')) {
+        try { input.dispatchEvent(new Event('input', { bubbles: true })); } catch { /* ignore */ }
+    }
+}
 
 /** Mirrors authors-note.js loadSettings() for the fields we sync, without emitting events. */
 export function refreshAuthorsNoteUi() {
@@ -459,6 +536,12 @@ socket.on('entity.changed', async (msg) => {
         else if (action === 'renamed') lists.characterRenamed(id, newId);
         else if (action === 'deleted') lists.characterDeleted(id);
         else if (action === 'external') lists.characterExternal(id);
+        return;
+    }
+
+    if (kind === 'backgrounds') {
+        // A background was uploaded, deleted or renamed in another tab: reload the list (the selection stays).
+        debounce('backgrounds', () => backgrounds.getBackgrounds?.().catch?.(error => log.debug('background list reload failed', error)), 300);
         return;
     }
 

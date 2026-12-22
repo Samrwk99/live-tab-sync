@@ -9,8 +9,9 @@ import * as textgen from '../../../../textgen-settings.js';
 import * as powerUser from '../../../../power-user.js';
 import EventSourceStream from '../../../../sse-stream.js';
 import * as reasoning from '../../../../reasoning.js';
+import * as backgrounds from '../../../../backgrounds.js';
 
-export { script, extensions, openai, groupChats, worldInfo, presetManager, textgen, powerUser, EventSourceStream, reasoning };
+export { script, extensions, openai, groupChats, worldInfo, presetManager, textgen, powerUser, EventSourceStream, reasoning, backgrounds };
 
 /** Exports Live Tab Sync cannot work without. */
 const REQUIRED = {

@@ -11,7 +11,7 @@ It has two parts, and **both are required**. Each has its own repository; instal
 
 **The first two numbers of the plugin's and the extension's versions must match.** Each folder has a version file in its root: `plugin-x.y.z.txt` in the plugin folder and `extension-x.y.z.txt` in the extension folder. `plugin-1.4.0.txt` with `extension-1.4.2.txt` is fine: the last number only changes for a fix to that one part. `plugin-1.4.0.txt` with `extension-1.5.0.txt` is not: update the other part too. If they don't match, SillyTavern shows a red warning on every page load.
 
-Tested against SillyTavern release **1.19.0**. Requires Node 20+.
+Tested against SillyTavern releases **1.19.0** and **1.20.1**. Requires Node 20+.
 
 ---
 
@@ -143,8 +143,9 @@ You can also untick **Enabled** in the extension settings, or disable the extens
   - The group editor's two lists (the group's members, and characters you can add) work the same way. A member added or removed in another tab moves between the two lists.
   - The character picker in open World Info entries ("Filter to Characters or Tags") gains, renames and drops characters the same way.
 - **Renames carry their data along in every tab.** When a chat is renamed elsewhere, its pin (welcome screen) moves to the new name. When a character is renamed, its tags, extra lorebooks, character Author's Note, attachments, gallery folder and "assistant" choice move to the new name too. That way, a later settings save from another tab doesn't put the old names back.
+- **Files and pictures:** documents, images and other files attached to messages show in every tab. **Data Bank** documents (global, character and chat) added, removed, turned off or renamed in one tab appear in the others, and the Data Bank window redraws if it's open. **Backgrounds** uploaded, renamed or deleted in one tab appear in the others' background list, and a background locked to a chat (or unlocked) changes in every tab showing that chat.
 - **Personas** (name, description, avatar) and **global regex scripts** created, edited or deleted in one tab appear in all others. These live inside `settings.json`, so in vanilla another tab's next settings save would silently undo them. Live Tab Sync pushes them to every tab first, so nothing is lost. Each tab keeps its own selected persona.
-- **Settings stay global and last-save-wins, exactly like vanilla.** The exception is a small list of live keys: by default the **default Author's Note settings and character notes, personas and global regex scripts**. These are pushed to other tabs immediately, so a stale tab doesn't revert them on its next settings save.
+- **Settings stay global and last-save-wins, exactly like vanilla.** The exception is a small list of live keys: by default the **default Author's Note settings and character notes, personas, global regex scripts and Data Bank documents**. These are pushed to other tabs immediately, so a stale tab doesn't revert them on its next settings save. Only the ones a tab actually changed are sent, and a tab that was offline catches up when it reconnects.
 - Changes made outside the browser (another tool, a tab without the extension, manual edits) are picked up by a file watcher. Affected tabs reload the chat.
 
 ---
@@ -243,12 +244,23 @@ Measured on one machine, editing the last message and saving (median of several 
 - The prompt inspector ("?" on a message) only has data in the tab that generated the message. SillyTavern stores it per browser.
 - Duplicating a browser tab gives the copy a new identity automatically.
 - The regex scripts editor list in another tab updates the next time it's opened. The scripts themselves apply immediately.
+- **Expression sprites** uploaded in one tab show in another tab after that tab reopens the chat: the Expressions extension keeps its own list of sprites.
 
 ## Changelog
 Newest first. Each plugin release is followed by the extension releases made while it was the latest plugin. The first two numbers of the plugin and extension versions must match.
 
 ### 1.5
 **Plugin 1.5.1**: A reply finished by another tab after the tab that started it closed now keeps its real thinking time ("Thought for 7 seconds" instead of "Thought for some time"). The plugin times it from when each part of the reply arrived, counted from the request until the reply text starts, like SillyTavern does. Fixed: for a swipe or reroll finished this way, the thinking (and its time) from the swipe being replaced could be kept when the new reply had none of its own.
+- **Extension 1.5.4**: Changes made in two tabs at the same moment.
+  - **Fixed:** when two tabs changed the same shared setting at once (for example each added a Data Bank document), each tab kept only the other tab's change, so the tabs disagreed and one document was lost from the Data Bank. Each change now says what it was made from, and both tabs merge the two changes the same way: entries added on either side are kept and entries removed on either side are removed. The merged result is saved. Older tabs ignore the extra information.
+  - **Fixed:** a shared setting arriving from another tab replaced SillyTavern's list in memory instead of updating it. An upload still in progress in this tab then added its document to the old list, and it was lost. Lists and objects are now updated in place.
+  - Tested with several files at once, mixed documents and images, and large files (a 25 MB document and a 6.5 MB image) on messages, in the Data Bank and as backgrounds.
+- **Extension 1.5.3**: Loading fix, files and pictures.
+  - **Fixed:** with uBlock Origin, Brave, AdGuard or another blocker using the EasyPrivacy list, the extension failed to load ("Extension "Live Tab Sync" failed to load: [object Event]"). One of its files was called `fingerprint.js`, a name those lists block on every site. It's now `line-hash.js`.
+  - **Data Bank:** global and character documents (and which ones are turned off) now reach other tabs straight away. Before, they didn't, and another tab's next settings save removed them from the Data Bank (the uploaded file stayed on disk). An open Data Bank window redraws when documents change in another tab, including chat documents.
+  - **Backgrounds:** backgrounds uploaded, renamed or deleted in one tab appear in the other tabs' lists, and locking or unlocking a chat's background changes it in every tab showing that chat.
+  - **Live settings keys** are now sent only when a tab changed them, so a tab that missed a change while offline can't send an old value back; it catches up from the saved settings when it reconnects.
+  - Documents and images attached to messages already synced; this is now covered by tests. Tested with SillyTavern 1.19.0 and 1.20.1.
 - **Extension 1.5.2**: Tells the plugin where the reply text starts when it finishes a reply for a closed tab, so the plugin can save the real thinking time (needs plugin 1.5.1; with plugin 1.5.0 it shows "Thought for some time" as before). While it's finishing, its own "Thinking…" header now also counts from the request, like SillyTavern does.
 
 **Plugin 1.5.0**: Incremental chat saves. A save can now carry only the changes (keep / drop / add lines). The plugin rebuilds the chat from its own copy, checks the fingerprint of every kept run and of the finished chat, runs the same busy and out-of-date checks as a full save, and forwards the full chat to SillyTavern's own save route, so backups and the integrity check are unchanged. If anything doesn't match it saves nothing and answers with a specific code, and the tab sends the full chat. The chat file's size is now reported to tabs (on joining a chat, after each save, and with each change) for the size threshold. The feature is announced in `/info` and on connect (`inc-save`), so a 1.5 extension with an older plugin just sends full saves.

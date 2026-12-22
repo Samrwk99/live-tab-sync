@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "Samrwk99",
-    "version": "1.5.2",
+    "version": "1.5.4",
     "homePage": "https://github.com/Samrwk99/live-tab-sync",
     "auto_update": false
 }

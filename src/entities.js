@@ -1,11 +1,12 @@
 // Everything that is not chat messages: lists of characters, groups, chats, presets, World Info and
 // Quick Replies, kick rules, and the small allow-list of live settings keys.
-import { script, st, worldInfo, presetManager, extensions, powerUser } from './st.js';
+import { script, st, worldInfo, presetManager, extensions, powerUser, backgrounds } from './st.js';
 import { state, settings, specKey, log, toast, sleep } from './state.js';
 import * as socket from './socket.js';
 import { fire } from './api.js';
 import * as lists from './lists.js';
 import { isOwnSettingsPath, mirrorOwnSettings, settingsSaved } from './settings-mirror.js';
+import { hashLineInto } from './line-hash.js';
 
 const timers = new Map();
 
@@ -150,6 +151,10 @@ export async function observe(path, init, res) {
             settingsSaved(body);
             mirrorOwnSettings();
             return sendLiveSettings(body);
+        case '/api/backgrounds/upload':
+        case '/api/backgrounds/delete':
+        case '/api/backgrounds/rename':
+            return notify('backgrounds', 'changed');
         case '/api/avatars/upload':
             return notify('persona', 'saved', { id: data?.path ?? null });
         case '/api/avatars/delete':
@@ -175,44 +180,298 @@ function setPath(root, path, value) {
     obj[keys[keys.length - 1]] = value;
 }
 
-let lastSentLive = '';
+/**
+ * For each live key: the value (canonical JSON) this tab last sent or received, i.e. what the other tabs have.
+ * Only keys that differ are sent, so a tab that missed a change can't send an old value back for a setting it
+ * didn't change itself.
+ */
+const liveSeen = new Map();
+let liveConnectedBefore = false;
+let liveCatchUpTimer = null;
+
+/**
+ * Each change says which value it was made from (by hash), in a reserved entry that older tabs ignore. When two
+ * tabs change the same setting at the same moment, each tab merges both changes the same way (for example both
+ * new Data Bank documents are kept) and sends the result, so every tab ends up with the same value.
+ */
+const BASES_ENTRY = '#bases';
+const HISTORY_SIZE = 16;
+/** key -> Map(hash -> canonical JSON) of recent values, to find what a change was made from. */
+const liveHistory = new Map();
+
+const liveRoots = () => ({ extension_settings: st.extensionSettings, power_user: powerUser.power_user });
+
+function liveKeys() {
+    return (settings().liveKeys ?? []).filter(key => !isOwnSettingsPath(key));
+}
+
+function plainObject(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sortKeys(value) {
+    if (Array.isArray(value)) return value.map(sortKeys);
+    if (plainObject(value)) {
+        const out = {};
+        for (const key of Object.keys(value).sort()) out[key] = sortKeys(value[key]);
+        return out;
+    }
+    return value;
+}
+
+/** JSON with object keys sorted, so equal values compare equal whatever their key order. */
+function canonical(value) {
+    return value === undefined ? undefined : JSON.stringify(sortKeys(value));
+}
+
+function hashOf(canon) {
+    const a = [];
+    const b = [];
+    hashLineInto(String(canon), a, b, 0);
+    return `${a[0].toString(36)}.${b[0].toString(36)}.${String(canon).length.toString(36)}`;
+}
+
+function remember(key, canon) {
+    if (canon === undefined) return null;
+    let history = liveHistory.get(key);
+    if (!history) liveHistory.set(key, history = new Map());
+    const id = hashOf(canon);
+    history.delete(id);
+    history.set(id, canon);
+    while (history.size > HISTORY_SIZE) history.delete(history.keys().next().value);
+    return id;
+}
+
+/** Identity of a list entry for merging: its url or id if it has one, otherwise its content. */
+function entryId(entry) {
+    if (plainObject(entry)) {
+        if (typeof entry.url === 'string') return `u:${entry.url}`;
+        if (typeof entry.id === 'string' || typeof entry.id === 'number') return `i:${entry.id}`;
+    }
+    return `j:${canonical(entry)}`;
+}
+
+function byId(list) {
+    const map = new Map();
+    for (const entry of list) {
+        const id = entryId(entry);
+        if (map.has(id)) return null;
+        map.set(id, entry);
+    }
+    return map;
+}
+
+/**
+ * Three-way merge of a value changed in two tabs from the same starting value. Symmetric: both tabs get the
+ * same result. Entries added on either side are kept, entries removed on either side are removed; when both
+ * changed the same plain value differently, the same one of the two wins everywhere.
+ */
+export function mergeLive(base, local, remote) {
+    const cb = canonical(base);
+    const cl = canonical(local);
+    const cr = canonical(remote);
+    if (cl === cr) return local;
+    if (cb === cl) return remote;
+    if (cb === cr) return local;
+    if (plainObject(local) && plainObject(remote) && (base === undefined || plainObject(base))) {
+        const from = base ?? {};
+        const out = {};
+        const keys = [...new Set([...Object.keys(from), ...Object.keys(local), ...Object.keys(remote)])].sort();
+        for (const key of keys) {
+            const value = mergeLive(from[key], local[key], remote[key]);
+            if (value !== undefined) out[key] = value;
+        }
+        return out;
+    }
+    if (Array.isArray(local) && Array.isArray(remote) && (base === undefined || Array.isArray(base))) {
+        const baseMap = byId(base ?? []);
+        const localMap = byId(local);
+        const remoteMap = byId(remote);
+        if (baseMap && localMap && remoteMap) {
+            const out = [];
+            for (const [id, entry] of baseMap) {
+                if (localMap.has(id) && remoteMap.has(id)) out.push(mergeLive(entry, localMap.get(id), remoteMap.get(id)));
+            }
+            const added = [...new Set([...localMap.keys(), ...remoteMap.keys()])].filter(id => !baseMap.has(id)).sort();
+            for (const id of added) {
+                const l = localMap.get(id);
+                const r = remoteMap.get(id);
+                out.push(l !== undefined && r !== undefined ? mergeLive(undefined, l, r) : (l ?? r));
+            }
+            return out;
+        }
+    }
+    return (cl ?? '') > (cr ?? '') ? local : remote;
+}
+
+/**
+ * Makes target equal to source, changing the existing arrays and objects rather than replacing them, and
+ * returns the value to store. SillyTavern code that's busy (for example a Data Bank upload still in progress)
+ * may hold on to a list and add to it when it finishes; replacing the list would lose that addition.
+ */
+function assignInPlace(target, source) {
+    if (Array.isArray(target) && Array.isArray(source)) {
+        const pool = new Map();
+        target.forEach((entry, index) => {
+            const id = plainObject(entry) || Array.isArray(entry) ? entryId(entry) : null;
+            if (id && !pool.has(id)) pool.set(id, entry);
+            else if (id === null) pool.set(`#${index}`, entry);
+        });
+        const next = source.map((entry, index) => {
+            const old = plainObject(entry) || Array.isArray(entry) ? pool.get(entryId(entry)) : undefined;
+            return old !== undefined ? assignInPlace(old, entry) : structuredClone(entry);
+        });
+        target.splice(0, target.length, ...next);
+        return target;
+    }
+    if (plainObject(target) && plainObject(source)) {
+        for (const key of Object.keys(target)) if (!Object.hasOwn(source, key)) delete target[key];
+        for (const [key, value] of Object.entries(source)) {
+            target[key] = Object.hasOwn(target, key) ? assignInPlace(target[key], value) : structuredClone(value);
+        }
+        return target;
+    }
+    return structuredClone(source);
+}
+
+/** What this tab holds for a live key now (canonical JSON), or undefined. */
+function localLiveJson(key) {
+    const [rootName, ...rest] = key.split('.');
+    const root = liveRoots()[rootName];
+    if (!root || !rest.length) return undefined;
+    return canonical(getPath(root, rest.join('.')));
+}
+
+/** Records what this tab started with, so its first save only sends what it changed. */
+export function startLiveSettings() {
+    for (const key of liveKeys()) {
+        const json = localLiveJson(key);
+        if (json !== undefined) {
+            liveSeen.set(key, json);
+            remember(key, json);
+        }
+    }
+    socket.onConnect(() => {
+        if (liveConnectedBefore) {
+            // Changes from other tabs may have been missed while offline: catch up from disk.
+            clearTimeout(liveCatchUpTimer);
+            liveCatchUpTimer = setTimeout(() => { catchUpLiveSettings().catch(error => log.debug('live settings catch-up failed', error)); }, 2500);
+        }
+        liveConnectedBefore = true;
+    });
+}
+
+/** Sends live values, each with the value it was made from. */
+function sendLiveValues(values, bases) {
+    if (!Object.keys(values).length) return;
+    socket.send({ t: 'settings.live', values: { ...values, [BASES_ENTRY]: bases } });
+}
 
 function sendLiveSettings(body) {
     if (!body || typeof body !== 'object') return;
     const values = {};
-    for (const key of settings().liveKeys ?? []) {
-        // This extension's own settings are mirrored separately (settings-mirror.js).
-        if (isOwnSettingsPath(key)) continue;
+    const bases = {};
+    for (const key of liveKeys()) {
         const value = getPath(body, key);
-        if (value !== undefined) values[key] = value;
+        if (value === undefined) continue;
+        const json = canonical(value);
+        const before = liveSeen.get(key);
+        if (before === json) continue;
+        if (before !== undefined) bases[key] = remember(key, before);
+        liveSeen.set(key, json);
+        remember(key, json);
+        values[key] = value;
     }
-    const serialized = JSON.stringify(values);
-    if (serialized === lastSentLive || serialized === '{}') return;
-    lastSentLive = serialized;
-    socket.send({ t: 'settings.live', values });
+    sendLiveValues(values, bases);
+}
+
+/**
+ * Takes values set in another tab (or saved while this tab was offline). Returns the keys that changed here.
+ * bases: for each key, the hash of the value the other tab changed (missing from older tabs and from disk).
+ */
+function applyLiveValues(values, bases = null) {
+    const roots = liveRoots();
+    const changed = [];
+    const resend = {};
+    const resendBases = {};
+    for (const [key, value] of Object.entries(values ?? {})) {
+        if (key === BASES_ENTRY || isOwnSettingsPath(key) || !(settings().liveKeys ?? []).includes(key)) continue;
+        const [rootName, ...rest] = key.split('.');
+        const root = roots[rootName];
+        if (!root || !rest.length || value === undefined) continue;
+        const path = rest.join('.');
+        const current = getPath(root, path);
+        const localJson = canonical(current);
+        const remoteJson = canonical(value);
+        const remoteId = remember(key, remoteJson);
+        let result = value;
+        const baseId = bases && typeof bases === 'object' ? bases[key] : undefined;
+        const baseJson = typeof baseId === 'string' ? liveHistory.get(key)?.get(baseId) : undefined;
+        if (localJson !== remoteJson && baseJson !== undefined && baseJson !== localJson) {
+            // Both tabs changed this setting from the same value: keep both changes.
+            result = mergeLive(JSON.parse(baseJson), current, value);
+            const resultJson = canonical(result);
+            if (resultJson !== remoteJson) {
+                resend[key] = result;
+                resendBases[key] = remoteId;
+            }
+            log.debug('merged changes made in two tabs at once:', key);
+        }
+        const resultJson = canonical(result);
+        liveSeen.set(key, resultJson);
+        remember(key, resultJson);
+        if (resultJson === localJson) continue;
+        setPath(root, path, assignInPlace(current, result));
+        changed.push(key);
+    }
+    if (changed.length) {
+        refreshAuthorsNoteUi();
+        if (changed.some(k => k.startsWith('power_user.persona') || k === 'power_user.default_persona')) {
+            debounce('personas', refreshPersonas, 300);
+        }
+        if (changed.some(k => k.includes('attachments'))) refreshDataBank();
+    }
+    if (Object.keys(resend).length) {
+        sendLiveValues(resend, resendBases);
+        // The merged value is new: save it, or the disk keeps only one tab's change.
+        script.saveSettingsDebounced();
+    }
+    return changed;
 }
 
 socket.on('settings.live', (msg) => {
-    const roots = { extension_settings: st.extensionSettings, power_user: powerUser.power_user };
-    let changed = false;
-    for (const [key, value] of Object.entries(msg.values ?? {})) {
-        if (isOwnSettingsPath(key) || !(settings().liveKeys ?? []).includes(key)) continue;
-        const [rootName, ...rest] = key.split('.');
-        const root = roots[rootName];
-        if (!root || !rest.length) continue;
-        if (JSON.stringify(getPath(root, rest.join('.'))) === JSON.stringify(value)) continue;
-        setPath(root, rest.join('.'), structuredClone(value));
-        changed = true;
-    }
-    if (changed) {
-        lastSentLive = '';
-        refreshAuthorsNoteUi();
-        if (Object.keys(msg.values ?? {}).some(k => k.startsWith('power_user.persona') || k === 'power_user.default_persona')) {
-            debounce('personas', refreshPersonas, 300);
-        }
-        fire('settings-live', msg.values);
-    }
+    const { [BASES_ENTRY]: bases, ...values } = msg.values ?? {};
+    if (applyLiveValues(values, bases).length) fire('settings-live', values);
 });
+
+/** After a reconnect: take what other tabs saved for the live keys while this tab was offline. */
+async function catchUpLiveSettings() {
+    if (!socket.isOpen()) return;
+    const res = await socket.getOriginalFetch()('/api/settings/get', { method: 'POST', headers: script.getRequestHeaders(), body: '{}' });
+    if (!res.ok) return;
+    const disk = JSON.parse((await res.json())?.settings ?? 'null');
+    if (!disk || typeof disk !== 'object') return;
+    const values = {};
+    for (const key of liveKeys()) {
+        const local = localLiveJson(key);
+        // Changed here and not sent yet: this tab's value is newer than the disk copy.
+        if (local !== liveSeen.get(key)) continue;
+        const value = getPath(disk, key);
+        if (value !== undefined && canonical(value) !== local) values[key] = value;
+    }
+    const changed = applyLiveValues(values);
+    if (changed.length) {
+        log.debug('live settings caught up from disk:', changed.join(', '));
+        fire('settings-live', values);
+    }
+}
+
+/** Redraws SillyTavern's Data Bank window if it's open (it redraws when its search box changes). */
+export function refreshDataBank() {
+    for (const input of document.querySelectorAll('.attachmentSearch')) {
+        try { input.dispatchEvent(new Event('input', { bubbles: true })); } catch { /* ignore */ }
+    }
+}
 
 /** Mirrors authors-note.js loadSettings() for the fields we sync, without emitting events. */
 export function refreshAuthorsNoteUi() {
@@ -459,6 +718,12 @@ socket.on('entity.changed', async (msg) => {
         else if (action === 'renamed') lists.characterRenamed(id, newId);
         else if (action === 'deleted') lists.characterDeleted(id);
         else if (action === 'external') lists.characterExternal(id);
+        return;
+    }
+
+    if (kind === 'backgrounds') {
+        // A background was uploaded, deleted or renamed in another tab: reload the list (the selection stays).
+        debounce('backgrounds', () => backgrounds.getBackgrounds?.().catch?.(error => log.debug('background list reload failed', error)), 300);
         return;
     }
 

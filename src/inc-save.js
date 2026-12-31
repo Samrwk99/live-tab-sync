@@ -514,6 +514,18 @@ export function planSave(path, text, loc) {
     return { key, final: result.final, body };
 }
 
+/** An incremental save that only adds messages to the chat as the server has it. Null without a matching copy. */
+export function appendBody(key, meta, lines, baseLength) {
+    const copy = copies.get(key);
+    const n = copy?.lines.length;
+    if (!copy || n !== baseLength || !pluginSupportsIncremental()) return null;
+    const ha = copy.ha.slice();
+    const hb = copy.hb.slice();
+    lines.forEach((line, i) => hashLineInto(line, ha, hb, n + i));
+    const fp = runFingerprint(ha, hb, 0, ha.length);
+    return `{"lts_inc":1,"meta":${JSON.stringify(meta)},"count":${ha.length},"fp":[${fp[0]},${fp[1]}],"ops":[["k",${n},${runFingerprint(copy.ha, copy.hb, 0, n).join(',')}],["a",${lines.join(',')}]]}`;
+}
+
 /** After a successful save: the server now has this chat. */
 export function saved(key, final, text, loc) {
     if (!key) return;

@@ -1,10 +1,12 @@
+import { script, st } from './st.js';
 import { state, PLUGIN_BASE, specKey, log, toast } from './state.js';
 import * as socket from './socket.js';
-import { consumeArm, deniedGeneration, generationMeta, recoverFromDenial } from './owner.js';
+import { consumeArm, deniedGeneration, generationMeta, recoverFromDenial, requestSent, replyStarted, dropOp, chatSaved, deny, stoppedWhilePreparing } from './owner.js';
 import { resync } from './room.js';
 import { observe } from './entities.js';
 import { confirmSaved } from './editing.js';
 import * as inc from './inc-save.js';
+import * as unsaved from './unsaved.js';
 
 const GENERATE_TARGETS = new Set([
     '/api/backends/chat-completions/generate',
@@ -68,28 +70,59 @@ async function handleGenerate(path, input, init) {
         setTimeout(recoverFromDenial, 1500);
         return synthetic(409, { error: { message: 'This chat is busy in another tab.' } });
     }
-    const op = state.connected ? consumeArm(bodyType(init)) : null;
-    if (!op) return originalFetch(input, init);
+    const armed = consumeArm(bodyType(init));
+    if (armed && stoppedWhilePreparing()) throw new DOMException('Generation was aborted.', 'AbortError');
+    // Without a reservation (it got lost, or the connection just dropped) a newer plugin makes one with the request.
+    const canReserve = armed?.lock.room && state.tabId && (state.features ?? []).includes('implicit-op');
+    if (!armed || (!armed.op && !canReserve) || (!state.connected && !canReserve)) return originalFetch(input, init);
+    let op = armed.op;
 
     const signal = init?.signal;
     if (signal) {
-        signal.addEventListener('abort', () => { if (!op.detached) socket.send({ t: 'stop', opId: op.opId }); }, { once: true });
+        signal.addEventListener('abort', () => {
+            const current = op ?? state.op;
+            if (!current || current.detached || socket.send({ t: 'stop', opId: current.opId })) return;
+            // No live connection right now: tell the plugin directly, or it would finish the reply by itself.
+            originalFetch(`${PLUGIN_BASE}/stop`, { method: 'POST', headers: script.getRequestHeaders(), body: JSON.stringify({ opId: current.opId }) }).catch(() => { });
+        }, { once: true });
     }
     const routed = withHeaders(init, {
         'X-LTS-Target': path,
-        'X-LTS-Op': op.opId,
+        'X-LTS-Op': op?.opId ?? '',
         'X-LTS-Tab': state.tabId,
-        'X-LTS-Meta': encodeURIComponent(JSON.stringify(generationMeta())),
+        'X-LTS-Lock': canReserve ? encodeURIComponent(JSON.stringify(armed.lock)) : null,
+        'X-LTS-Meta': encodeURIComponent(JSON.stringify(generationMeta(armed.type))),
     });
-    log.debug('routing generation through plugin', path, op.opId);
+    log.debug('routing generation through plugin', path, op?.opId ?? '(reserving with the request)');
+    requestSent(null, armed.type);
     const res = await originalFetch(`${PLUGIN_BASE}/proxy/generate`, routed);
+    if (res.headers.has('X-LTS-Stream')) {
+        requestSent(res.headers.get('X-LTS-Op'), armed.type);
+        op = state.op;
+        if (res.ok) replyStarted();
+    } else if (res.status === 409) {
+        let code = '';
+        try { code = String((await res.clone().json())?.error ?? ''); } catch { /* ignore */ }
+        if (code === 'lts-busy') {
+            // Another tab got there first, or the plugin no longer knows this reservation.
+            if (!state.op) {
+                deny(String(st.chat.at(-1)?.is_user ? st.chat.at(-1).mes : ''));
+                toast('warning', 'Another tab is already busy in this chat. Your request was not sent.');
+                setTimeout(recoverFromDenial, 1500);
+                return synthetic(409, { error: { message: 'This chat is busy in another tab.' } });
+            }
+            log.warn('the plugin lost track of this generation; generating without sync');
+            dropOp();
+            return originalFetch(input, init);
+        }
+    }
     // A reply the plugin forwarded from SillyTavern carries X-LTS-Stream, whatever its status (a provider's own
     // 404 must not be repeated). Without it, a 404 or an lts-* error means the plugin itself could not route this.
     const broken = !res.headers.has('X-LTS-Stream') && await proxyBroken(res);
     if (broken) {
         log.warn('plugin cannot route generations right now; generating without sync');
-        state.op = null;
-        socket.send({ t: 'lock.release', opId: op.opId, force: true });
+        if (op) socket.send({ t: 'lock.release', opId: op.opId, force: true });
+        dropOp();
         return originalFetch(input, init);
     }
     return res;
@@ -140,11 +173,10 @@ async function doSave(path, input, init) {
         log.debug('skipped saving a reply that continues without this tab', skip.file);
         return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
-    if (!state.connected) {
-        if (loc) inc.dropCopy(inc.keyFor(path, loc.meta));
-        return originalFetch(input, init);
-    }
     const room = state.room;
+    // What this save adds is remembered until it is confirmed, whatever happens to the page or the server meanwhile.
+    const key = loc ? inc.keyFor(path, loc.meta) : null;
+    const base = key ? inc.copyLines(key) : null;
     const ltsHeaders = {
         'X-LTS-Target': path,
         'X-LTS-Tab': state.tabId,
@@ -159,20 +191,26 @@ async function doSave(path, input, init) {
             log.debug('incremental save planning failed', error);
         }
     }
+    if (key && plan.final) unsaved.remember(key, base, plan.final.lines, loc.meta, path);
 
     let res = null;
+    let inflight = null;
     if (plan.body) {
         const headers = new Headers(init?.headers ?? {});
         headers.delete('Content-Encoding');
         headers.set('Content-Type', 'application/json');
         for (const [key, value] of Object.entries(ltsHeaders)) headers.set(key, String(value));
         headers.set('X-LTS-Inc', '1');
+        inflight = { body: plan.body, headers: ltsHeaders };
+        unsaved.setInflight(inflight);
         try {
             res = await originalFetch(`${PLUGIN_BASE}/proxy/save`, { method: 'POST', headers, body: plan.body, cache: 'no-cache', signal: init?.signal });
         } catch (error) {
             if (error?.name === 'AbortError') throw error;
             log.debug('incremental save failed to send; sending the full chat', error);
             res = null;
+        } finally {
+            unsaved.clearInflight(inflight);
         }
         if (res && (res.status === 422 || res.status === 400 || res.status === 404)) {
             let error = {};
@@ -199,14 +237,12 @@ async function doSave(path, input, init) {
             res = await originalFetch(`${PLUGIN_BASE}/proxy/save`, routed);
         } catch (error) {
             log.warn('proxy save failed, falling back to direct save', error);
-            if (plan.key) inc.dropCopy(plan.key);
-            return originalFetch(input, init);
+            return directSave(input, init, key);
         }
         if (await proxyBroken(res)) {
             // Saving a chat sends the whole chat, so repeating it directly is safe and keeps the user's work.
             log.warn('proxy save unavailable; saving directly', res.status);
-            if (plan.key) inc.dropCopy(plan.key);
-            return originalFetch(input, init);
+            return directSave(input, init, key);
         }
     }
 
@@ -218,9 +254,12 @@ async function doSave(path, input, init) {
         try { error = await res.clone().json(); } catch { /* ignore */ }
         if (String(error?.error || '').startsWith('lts-')) {
             const busy = error.error === 'lts-busy';
-            toast('warning', busy
+            if (deniedGeneration()) unsaved.forget(key); // the message goes back into the input box
+            // New messages are put back into the refreshed chat (see unsaved.js); other changes can't be.
+            else if (!unsaved.has(key)) toast('warning', busy
                 ? 'Another tab is busy in this chat, so this change was not saved. The chat has been refreshed.'
                 : 'This chat was changed in another tab, so this change was not saved. The chat has been refreshed.');
+            if (room) chatSaved(room.local); // nothing more is coming for this reply
             setTimeout(() => resync(error.error), 50);
             // Tell SillyTavern the save went through so it does not show the integrity/overwrite dialog.
             return synthetic(200, { ok: true });
@@ -231,9 +270,23 @@ async function doSave(path, input, init) {
         room.rev = Number(revHeader);
     }
     if (res.ok && sizeHeader !== null && sameRoom) room.size = Number(sizeHeader);
-    if (res.ok) inc.saved(plan.key, plan.final, text, loc);
-    else if (plan.key) inc.dropCopy(plan.key);
+    if (res.ok) {
+        inc.saved(plan.key, plan.final, text, loc);
+        unsaved.forget(key);
+        if (sameRoom) chatSaved(room.local);
+    } else if (plan.key) inc.dropCopy(plan.key);
     if (res.ok && roomHeader) confirmSaved(decodeURIComponent(roomHeader));
+    return res;
+}
+
+/** Saves the way plain SillyTavern does. If that fails too, the copy and what is unsaved are kept for later. */
+async function directSave(input, init, key) {
+    const res = await originalFetch(input, init);
+    if (res.ok && key) {
+        inc.dropCopy(key);
+        unsaved.forget(key);
+        chatSaved(key);
+    }
     return res;
 }
 

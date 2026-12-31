@@ -124,3 +124,8 @@ body.lts-spectating #send_textarea {
 .lts-settings .lts-field-error:empty {
     display: none;
 }
+
+/* Send and Stop never show together, also when something else shows the Stop button by itself. */
+#rightSendForm:has(> #mes_stop[style*="flex"]) > #send_but {
+    display: none;
+}

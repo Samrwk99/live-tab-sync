@@ -7,6 +7,7 @@ import { fire } from './api.js';
 import * as lists from './lists.js';
 import { isOwnSettingsPath, mirrorOwnSettings, settingsSaved } from './settings-mirror.js';
 import { hashLineInto } from './line-hash.js';
+import { captureEdit, closeEdit } from './editing.js';
 
 const timers = new Map();
 
@@ -521,6 +522,8 @@ async function kick(message) {
         try { script.stopGeneration(); } catch { /* ignore */ }
         for (let i = 0; i < 40 && st.isSendPress; i++) await sleep(100);
     }
+    const edit = captureEdit();
+    if (edit) closeEdit(edit.id); // while its message still exists: SillyTavern empties the chat first
     try {
         await script.closeCurrentChat();
     } catch (error) {

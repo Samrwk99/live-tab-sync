@@ -16,6 +16,7 @@ import { installEditing } from './src/editing.js';
 import './src/tasks.js';
 import { startSettingsMirror } from './src/settings-mirror.js';
 import { startLiveSettings } from './src/entities.js';
+import { installUnsaved } from './src/unsaved.js';
 
 async function probePlugin() {
     try {
@@ -73,6 +74,7 @@ async function boot() {
     installEditing();
     installLists();
     installSession();
+    installUnsaved();
     startSettingsMirror();
     startLiveSettings();
     log.debug('character list captured:', listCaptured());

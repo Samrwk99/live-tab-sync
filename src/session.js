@@ -4,7 +4,7 @@
 import { script, st } from './st.js';
 import { state, log, toast, sleep } from './state.js';
 import * as socket from './socket.js';
-import { captureEdit, noticeCopy } from './editing.js';
+import { captureEdit, noticeCopy, closeEdit } from './editing.js';
 import { detachOp } from './owner.js';
 
 const KIND = 'session';
@@ -80,6 +80,7 @@ async function closeOwnChat() {
     }
     for (let i = 0; i < 50 && st.isSendPress; i++) await sleep(100);
 
+    if (edit) closeEdit(edit.id); // while its message still exists: SillyTavern empties the chat first
     try {
         await script.closeCurrentChat();
     } catch (error) {

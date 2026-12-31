@@ -1,6 +1,6 @@
 export const PLUGIN_ID = 'live-tab-sync';
 export const PROTOCOL = 2;
-export const VERSION = '1.5.1';
+export const VERSION = '1.6.0';
 export const BASE_PATH = `/api/plugins/${PLUGIN_ID}`;
 export const WS_PATH = `${BASE_PATH}/ws`;
 
@@ -33,6 +33,11 @@ export const ROOM_CACHE_LIMIT = 64;
 export const CACHE_BYTE_BUDGET = 256 * 1024 * 1024;
 export const DEFAULT_MAX_DURATION_MS = 10 * 60_000;
 export const TASK_CLAIM_TIMEOUT_MS = 60_000;
+/** How often a reply being received is written to the plugin's folder (see the journal in store.js). */
+export const JOURNAL_MS = 500;
+/** On shutdown: how long tabs get to save a reply that was cut off, and how long running saves may take. */
+export const SHUTDOWN_REPLY_MS = 2_000;
+export const SHUTDOWN_SAVES_MS = 8_000;
 
 /** Pending commit tasks and post-processing markers older than this are discarded on load. */
 export const PENDING_MAX_AGE_MS = 24 * 60 * 60 * 1000;

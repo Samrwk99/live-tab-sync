@@ -7,7 +7,8 @@ import sanitize from 'sanitize-filename';
 import {
     PROTOCOL, VERSION, WS_PATH, TICKET_TTL_MS, HEARTBEAT_MS, CLIENT_GRACE_MS, STOP_GRACE_MS,
     ROOM_EMPTY_GRACE_MS, IDLE_LOCK_LEASE_MS, STREAM_BUFFER_CAP, STREAM_RETENTION_MS, PATCH_MAX_BYTES,
-    PATCH_MAX_ITEMS, ROOM_CACHE_LIMIT, DEFAULT_MAX_DURATION_MS, TASK_CLAIM_TIMEOUT_MS, CACHE_BYTE_BUDGET, PENDING_MAX_AGE_MS, GENERATE_TARGETS, SAVE_TARGETS,
+    PATCH_MAX_ITEMS, ROOM_CACHE_LIMIT, DEFAULT_MAX_DURATION_MS, TASK_CLAIM_TIMEOUT_MS, CACHE_BYTE_BUDGET, PENDING_MAX_AGE_MS,
+    GENERATE_TARGETS, SAVE_TARGETS, JOURNAL_MS, SHUTDOWN_REPLY_MS, SHUTDOWN_SAVES_MS,
 } from './constants.js';
 import { log } from './log.js';
 import { diffChat, diffSize } from './diff.js';
@@ -170,7 +171,16 @@ function spliceHashes(old, lines, diff) {
 }
 
 /** What this plugin version supports beyond protocol 2; sent in /info and the welcome message. */
-export const FEATURES = ['ws', 'sse', 'generate-proxy', 'save-proxy', 'orphan-commit', 'watcher', 'inc-save'];
+export const FEATURES = ['ws', 'sse', 'generate-proxy', 'save-proxy', 'orphan-commit', 'watcher', 'inc-save', 'implicit-op'];
+
+/** Whether a message holds the beginning of the reply a task received. */
+function sameStart(mes, task) {
+    const start = String(task.committing ?? '').trim().slice(0, 40);
+    return start.length > 0 && mes.trim().startsWith(start.slice(0, Math.max(1, Math.min(start.length, mes.trim().length))));
+}
+
+/** A closing page may still have a last save on its way. */
+const BYE_GRACE_MS = 1_000;
 
 const MAX_TICKETS = 500;
 const MAX_SSE_BACKLOG = 4 * 1024 * 1024;
@@ -490,6 +500,7 @@ export class Hub {
                     try { client.ws.terminate(); } catch { /* ignore */ }
                 }
                 client.ws = ws;
+                client.left = false;
                 resumed = true;
             } else if (isOpen(client.ws)) {
                 // Duplicated browser tab (sessionStorage was copied): give the newcomer a fresh id.
@@ -524,6 +535,12 @@ export class Hub {
         user.dirs = client.dirs;
         user.clients.add(client);
         this.watchers.ensure(client.handle, client.dirs);
+        // A tab whose connection was down for a while, but whose reply kept arriving, still owns that reply.
+        let ownedOp = null;
+        for (const op of this.ops.values()) {
+            if (op.owner && op.owner !== client && op.owner.tabId === tabId && op.owner.instance === instance && op.owner.handle === client.handle) op.owner = client;
+            if (op.owner === client && !op.orphaned && !op.pendingCommit) ownedOp = op.opId;
+        }
 
         safeSend(ws, {
             t: 'welcome',
@@ -533,6 +550,7 @@ export class Hub {
             protocol: PROTOCOL,
             version: VERSION,
             features: FEATURES,
+            ownedOp,
         });
 
         if (resumed && client.room) {
@@ -559,7 +577,7 @@ export class Hub {
         this.users.get(client.handle)?.clients.delete(client);
         if (client.room) this.#leaveRoom(client, client.room);
 
-        for (const op of this.ops.values()) {
+        for (const op of [...this.ops.values()]) {
             if (op.owner === client) this.#onOwnerGone(op);
         }
         for (const task of this.tasks.values()) {
@@ -743,11 +761,21 @@ export class Hub {
                 size: this.#fileSize(room),
                 op: this.#opInfo(room.op),
                 live: room.op?.live ?? null,
+                pending: [...this.tasks.values()].some(t => t.handle === room.handle && t.room === room.local),
                 members: room.members.size,
                 locks: this.#lockList(room),
-                postprocess: marker ?? null,
+                postprocess: this.#offerMarker(client, room, marker),
             });
         });
+    }
+
+    /** The side effects a finished reply still needs are given to one tab only, also when several join at once. */
+    #offerMarker(client, room, marker) {
+        if (!marker) return null;
+        const offered = room.markerOffer;
+        if (offered && offered.marker === marker && offered.tabId !== client.tabId && now() - offered.at < 30_000 && isOpen(this.clients.get(offered.tabId)?.ws)) return null;
+        room.markerOffer = { marker, tabId: client.tabId, at: now() };
+        return marker;
     }
 
     #leaveRoom(client, room) {
@@ -872,9 +900,18 @@ export class Hub {
 
     #onMessage(client, msg) {
         if (msg.t !== 'activity' && msg.t !== 'ping') client.lastActiveAt = now();
+        if (msg.t !== 'bye') client.left = false;
         switch (msg.t) {
             case 'activity':
                 client.lastActiveAt = now();
+                break;
+            case 'bye':
+                // The page is closing: no need to wait and see whether it reconnects.
+                client.left = true;
+                setTimeout(() => { if (client.left && this.clients.get(client.tabId) === client) this.#finalizeGone(client); }, BYE_GRACE_MS);
+                break;
+            case 'op.target':
+                this.#onOpTarget(client, msg);
                 break;
             case 'ping':
                 // Liveness probe from a tab that just woke up or suspects its connection died.
@@ -948,21 +985,35 @@ export class Hub {
             return;
         }
         const room = this.getRoom(client.handle, spec, client.dirs);
-        const existing = room.op;
-        if (existing) {
-            if (existing.owner === client && !existing.orphaned && !existing.pendingCommit) {
-                existing.depth = (existing.depth || 1) + 1;
-                this.#send(client, { t: 'lock.granted', reqId, opId: existing.opId, reentrant: true });
-            } else {
-                this.#send(client, { t: 'lock.denied', reqId, reason: 'busy', op: this.#opInfo(existing) });
+        const decide = () => {
+            const existing = room.op;
+            if (existing) {
+                if (existing.owner === client && !existing.orphaned && !existing.pendingCommit) {
+                    existing.depth = (existing.depth || 1) + 1;
+                    this.#send(client, { t: 'lock.granted', reqId, opId: existing.opId, reentrant: true });
+                } else {
+                    this.#send(client, { t: 'lock.denied', reqId, reason: 'busy', op: this.#opInfo(existing) });
+                }
+                return;
             }
-            return;
-        }
+            if (this.clients.get(client.tabId) !== client) return; // closed while waiting
+            const op = this.#createOp(room, client, msg);
+            this.#send(client, { t: 'lock.granted', reqId, opId: op.opId, rev: room.rev });
+        };
+        // Saves already being written for this chat finish first. Otherwise the new message would be saved on
+        // top of a version that is just being replaced, and be refused as out of date.
+        if (room.busy) this.#enqueue(room, decide);
+        else decide();
+    }
+
+    #createOp(room, client, msg) {
         const kind = OP_KINDS.has(msg.kind) ? msg.kind : 'generate';
         const policy = OWNER_POLICIES.has(msg.policy) ? msg.policy : 'continue';
         const maxMinutes = Number(msg.maxMinutes);
         const op = {
             opId: randomUUID(),
+            /** The commit task this operation gets if its tab goes away (also names its journal). */
+            taskId: randomUUID(),
             room,
             owner: client,
             kind,
@@ -971,6 +1022,10 @@ export class Hub {
             maxMs: Number.isFinite(maxMinutes) && maxMinutes > 0 ? maxMinutes * 60_000 : DEFAULT_MAX_DURATION_MS,
             startedAt: now(),
             stream: null,
+            /** Id of the last stream whose reply is known to be in the saved chat. */
+            savedStream: null,
+            /** Where the reply goes, as the tab announced it before asking for it (op.target). */
+            target: null,
             orphaned: false,
             pendingCommit: false,
             releaseRequested: false,
@@ -982,8 +1037,51 @@ export class Hub {
         };
         room.op = op;
         this.ops.set(op.opId, op);
-        this.#send(client, { t: 'lock.granted', reqId, opId: op.opId });
         this.#broadcastRoom(room, { t: 'room.busy', room: room.local, op: this.#opInfo(op) }, client);
+        return op;
+    }
+
+    /**
+     * Where the coming reply belongs: its position, and whether it is a new message, a swipe or a continue. Known
+     * before the first word arrives, so a reply whose tab closes that early still lands in the right place.
+     */
+    #setTarget(op, target) {
+        if (!target || typeof target !== 'object' || !Number.isInteger(target.messageId) || target.messageId < 0) return;
+        op.target = { messageId: target.messageId, message: null, type: String(target.type || '') };
+        op.base = null;
+        op.live = null; // belongs to the previous reply of this operation (group members, auto-continue)
+    }
+
+    #onOpTarget(client, msg) {
+        const op = this.ops.get(String(msg.opId || ''));
+        if (op && op.owner === client && !op.orphaned && !(op.stream && !op.stream.done)) this.#setTarget(op, msg.target);
+    }
+
+    /** Remembers what the chat looked like where the reply goes, to tell later whether the chat moved on. */
+    #baseOf(op) {
+        if (op.base) return op.base;
+        const at = op.live?.messageId ?? op.target?.messageId;
+        const cache = op.room.cache;
+        if (!cache || !Number.isInteger(at)) return null;
+        op.base = { count: Math.max(cache.length - 1, 0), line: cache[at + 1] ?? null };
+        return op.base;
+    }
+
+    /** True if this operation received (part of) a reply that isn't in the saved chat yet. */
+    #replyUnsaved(op) {
+        const stream = op.stream;
+        return !!(stream && stream.status >= 200 && stream.status < 300 && (stream.bytes > 0 || stream.truncated)
+            && op.savedStream !== stream.id && op.kind !== 'impersonate');
+    }
+
+    /** Called when the owner's save of the chat went through: is the finished reply in it? */
+    #noteReplySaved(op, lines) {
+        const at = op.live?.messageId ?? op.target?.messageId ?? lines.length - 2;
+        const line = lines[Math.min(at, lines.length - 2) + 1];
+        if (!line || (op.base && op.base.line === line)) return;
+        try { if (JSON.parse(line)?.is_user) return; } catch { return; }
+        op.savedStream = op.stream.id;
+        this.#dropJournal(op);
     }
 
     #onLockRelease(client, msg) {
@@ -1002,6 +1100,7 @@ export class Hub {
     #releaseOp(op, reason) {
         clearTimeout(op.leaseTimer);
         if (op.stream) clearTimeout(op.stream.maxTimer);
+        this.#dropJournal(op);
         this.ops.delete(op.opId);
         const room = op.room;
         if (room.op === op) {
@@ -1012,19 +1111,32 @@ export class Hub {
     }
 
     #onOwnerGone(op) {
-        if (op.stream && !op.stream.done) {
-            this.#orphanOp(op, 'owner-gone');
-        } else if (!op.pendingCommit && !op.orphaned) {
-            // Nothing in flight: give a short lease in case a request is about to arrive, then release.
-            clearTimeout(op.leaseTimer);
-            op.leaseTimer = setTimeout(() => {
-                if (this.ops.get(op.opId) === op && !op.stream && !op.pendingCommit) this.#releaseOp(op, 'owner-gone');
-                else if (this.ops.get(op.opId) === op && op.stream?.done && !op.orphaned) this.#releaseOp(op, 'owner-gone');
-            }, IDLE_LOCK_LEASE_MS);
+        if (op.orphaned || op.pendingCommit) {
             op.owner = null;
-        } else {
-            op.owner = null;
+            return;
         }
+        if (op.stream && !op.stream.done) {
+            // Its live connection is gone, but the reply itself is still being delivered to the page: the page is
+            // alive (busy, or on a bad connection) and will save the reply. If that ends too, the reply is taken over.
+            if (!op.stream.ownerGone && !op.owner?.left) return;
+            this.#orphanOp(op, 'owner-gone');
+            return;
+        }
+        if (this.#replyUnsaved(op)) {
+            // The reply had finished, but its tab closed before saving it.
+            this.#orphanOp(op, 'owner-gone-unsaved');
+            return;
+        }
+        if (op.stream || op.owner?.left) {
+            this.#releaseOp(op, 'owner-gone');
+            return;
+        }
+        // Nothing in flight: give a short lease in case a request is about to arrive, then release.
+        clearTimeout(op.leaseTimer);
+        op.leaseTimer = setTimeout(() => {
+            if (this.ops.get(op.opId) === op && !op.stream && !op.pendingCommit) this.#releaseOp(op, 'owner-gone');
+        }, IDLE_LOCK_LEASE_MS);
+        op.owner = null;
     }
 
     #onStreamRelay(client, msg) {
@@ -1041,6 +1153,9 @@ export class Hub {
                 seq: 0,
                 type: String(msg.type || ''),
             };
+            op.base = null;
+            this.#baseOf(op);
+            if (op.stream) op.stream.journalInfo = false;
         } else if (msg.t === 'stream.state' && op.live) {
             op.live.mes = String(msg.mes ?? '');
             op.live.reasoning = String(msg.reasoning ?? '');
@@ -1074,6 +1189,15 @@ export class Hub {
         } else if (stream) {
             this.#abortStream(stream, 'stop');
         }
+    }
+
+    /** POST /stop — Stop pressed in a tab whose live connection is down at that moment. */
+    handleStopRequest(req, res) {
+        const op = this.ops.get(String(req.body?.opId || ''));
+        if (!op || op.room.handle !== req.user.profile.handle) return res.sendStatus(404);
+        op.stopRequestedAt = now();
+        if (op.stream && !op.stream.done && (op.stream.ownerGone || op.orphaned)) this.#abortStream(op.stream, 'stop');
+        return res.sendStatus(204);
     }
 
     #onEntityNotice(client, msg) {
@@ -1136,9 +1260,10 @@ export class Hub {
             return res.status(400).json({ error: 'lts-bad-target' });
         }
         if (this.#loopbackIsBlocked()) return res.status(503).json({ error: 'lts-loopback-blocked' });
-        const op = this.ops.get(String(req.get('x-lts-op') || ''));
+        let op = this.ops.get(String(req.get('x-lts-op') || ''));
         const tabId = String(req.get('x-lts-tab') || '');
         const handle = req.user.profile.handle;
+        if (!op && req.get('x-lts-lock')) op = await this.#implicitOp(req, handle, tabId);
         if (!op || op.room.handle !== handle || op.owner?.tabId !== tabId || op.orphaned || op.pendingCommit) {
             return res.status(409).json({ error: 'lts-busy' });
         }
@@ -1164,6 +1289,11 @@ export class Hub {
             /** For each buffered chunk: the byte offset where it ends and when it arrived (for thinking times). */
             chunkEnds: [],
             chunkTimes: [],
+            /** Called once the backend has answered (or never will). */
+            answered: [],
+            /** Received but not yet written to the journal. */
+            journalQueue: [],
+            journalTimer: null,
             truncated: false,
             done: false,
             endReason: null,
@@ -1180,6 +1310,7 @@ export class Hub {
         op.origin = origin;
         op.meta = meta;
         this.streams.set(stream.id, stream);
+        this.#baseOf(op);
 
         res.on('close', () => {
             if (!res.writableEnded) this.#onOwnerResponseClosed(op, stream);
@@ -1207,6 +1338,7 @@ export class Hub {
         stream.upstream = upstream;
         stream.status = upstream.statusCode ?? 0;
         stream.contentType = String(upstream.headers['content-type'] || '');
+        for (const fn of stream.answered.splice(0)) fn();
 
         if (stream.status === 403 && /text\/html/i.test(stream.contentType)) {
             // Small HTML refusal pages are read whole so a whitelist block can be told apart from other errors.
@@ -1234,6 +1366,7 @@ export class Hub {
             copyHeaders(upstream, res);
             res.setHeader('Cache-Control', 'no-cache, no-transform');
             res.setHeader('X-LTS-Stream', stream.id);
+            res.setHeader('X-LTS-Op', op.opId);
             res.flushHeaders?.();
         }
 
@@ -1247,12 +1380,82 @@ export class Hub {
         upstream.on('close', () => this.#finishStream(stream, stream.endReason ?? 'closed'));
     }
 
+    /**
+     * A generation whose lock request got lost or came too late (very slow server, connection just dropped):
+     * the request itself carries what the lock request would have, so the reply is still synced and protected.
+     */
+    async #implicitOp(req, handle, tabId) {
+        let lock = null;
+        try { lock = JSON.parse(decodeURIComponent(String(req.get('x-lts-lock')))); } catch { /* ignore */ }
+        const spec = normalizeSpec(lock?.room);
+        if (!spec || !tabId) return null;
+        const room = this.getRoom(handle, spec, req.user.directories);
+        const known = this.clients.get(tabId);
+        if (known && known.handle !== handle) return null;
+        return await this.#enqueue(room, () => {
+            const existing = room.op;
+            if (existing) return existing.owner?.tabId === tabId && !existing.orphaned && !existing.pendingCommit ? existing : null;
+            // A tab that isn't connected right now is remembered by its id, and recognised when it reconnects.
+            const owner = known ?? { tabId, instance: String(lock.instance || ''), handle, dirs: req.user.directories, ws: null, room: null, lastActiveAt: now(), label: '' };
+            const op = this.#createOp(room, owner, lock);
+            this.#setTarget(op, lock.target);
+            return op;
+        });
+    }
+
+    #journal(stream, chunk) {
+        const op = stream.op;
+        if (stream.status < 200 || stream.status >= 300) return;
+        stream.journalQueue.push(chunk);
+        if (stream.journalTimer) return;
+        stream.journalTimer = setTimeout(() => this.#flushJournal(op, stream), JOURNAL_MS);
+        stream.journalTimer.unref?.();
+    }
+
+    async #flushJournal(op, stream) {
+        stream.journalTimer = null;
+        if (op.journalDropped === stream.id || op.savedStream === stream.id || this.closing) return;
+        if (stream.journalWriting) {
+            stream.journalTimer = setTimeout(() => this.#flushJournal(op, stream), JOURNAL_MS);
+            return;
+        }
+        stream.journalWriting = true;
+        try {
+            if (op.journalStream !== stream.id) {
+                // A new reply in the same operation (the next group member, auto-continue) starts a new journal.
+                this.store.deleteJournal(op.room.handle, op.taskId);
+                op.journalStream = stream.id;
+                stream.journalInfo = false;
+            }
+            if (!stream.journalInfo) {
+                stream.journalInfo = true;
+                this.store.saveJournalInfo(this.#plainTask(op, stream));
+            }
+            const data = Buffer.concat(stream.journalQueue.splice(0));
+            if (data.length) await this.store.appendJournal(op.room.handle, op.taskId, data);
+        } finally {
+            stream.journalWriting = false;
+            // Saved while this was being written: nothing to keep.
+            if (op.journalDropped === stream.id) this.store.deleteJournal(op.room.handle, op.taskId);
+        }
+    }
+
+    #dropJournal(op) {
+        const stream = op.stream;
+        if (!stream || op.journalDropped === stream.id) return;
+        op.journalDropped = stream.id;
+        clearTimeout(stream.journalTimer);
+        stream.journalQueue.length = 0;
+        if (op.journalStream) this.store.deleteJournal(op.room.handle, op.taskId);
+    }
+
     #pushChunk(stream, chunk) {
         if (stream.bytes + chunk.length <= STREAM_BUFFER_CAP) {
             stream.chunks.push(chunk);
             stream.bytes += chunk.length;
             stream.chunkEnds.push(stream.bytes);
             stream.chunkTimes.push(now());
+            this.#journal(stream, chunk);
         } else {
             stream.truncated = true;
         }
@@ -1291,6 +1494,7 @@ export class Hub {
         if (stream.done) return;
         stream.done = true;
         stream.endReason = stream.endReason ?? reason;
+        for (const fn of stream.answered.splice(0)) fn();
         clearTimeout(stream.maxTimer);
         if (!stream.ownerGone && !stream.ownerRes.writableEnded) {
             try { stream.ownerRes.end(); } catch { /* ignore */ }
@@ -1313,6 +1517,11 @@ export class Hub {
         } else if (!op.owner) {
             // Owner vanished without the stream being orphaned (e.g. WebSocket dropped first).
             this.#orphanOp(op, 'owner-gone');
+        } else if (!isOpen(op.owner.ws)) {
+            // The page got the whole reply but isn't connected. Give it time to save it, then take over.
+            op.leaseTimer = setTimeout(() => {
+                if (this.ops.get(op.opId) === op && op.owner && !isOpen(op.owner.ws) && !this.clients.has(op.owner.tabId)) this.#onOwnerGone(op);
+            }, CLIENT_GRACE_MS + IDLE_LOCK_LEASE_MS);
         }
     }
 
@@ -1359,26 +1568,44 @@ export class Hub {
         this.#claimTask(task, client, true);
     }
 
-    #ensureTask(op) {
-        if (op.task) return op.task;
-        const begin = op.live ? { messageId: op.live.messageId, message: op.live.message, type: op.live.type } : null;
-        op.task = {
-            taskId: randomUUID(),
+    /** The commit task of an operation as plain data (also what its journal holds). */
+    #plainTask(op, stream = op.stream) {
+        const begin = op.live ? { messageId: op.live.messageId, message: op.live.message, type: op.live.type } : op.target;
+        return {
+            taskId: op.taskId,
             opId: op.opId,
             handle: op.room.handle,
             spec: op.room.spec,
             room: op.room.local,
-            streamId: op.stream?.id ?? null,
+            streamId: stream?.id ?? null,
             meta: op.meta ?? {},
             genType: op.genType,
             begin,
+            base: this.#baseOf(op),
+            contentType: stream?.contentType ?? '',
+            status: stream?.status ?? 200,
             createdAt: now(),
             claimedBy: null,
             claimedAt: 0,
         };
+    }
+
+    #ensureTask(op) {
+        if (op.task) return op.task;
+        op.task = this.#plainTask(op);
         this.tasks.set(op.task.taskId, op.task);
         log.debug(`commit task created for ${op.room.local} (genType=${op.genType || '-'})`);
         return op.task;
+    }
+
+    /** Writes a task with everything received so far to disk. */
+    #persistTask(task, stream) {
+        const { claimTimer: _timer, ...plain } = task; // a timer object can't be written to disk
+        const raw = stream ? Buffer.concat(stream.chunks).toString('utf8') : task.raw;
+        if (typeof raw !== 'string') return;
+        this.store.saveTask({ ...plain, claimedBy: null, raw, contentType: stream?.contentType ?? task.contentType, status: stream?.status ?? task.status });
+        if (stream) this.#dropJournal(stream.op);
+        this.store.deleteJournal(task.handle, task.taskId);
     }
 
     #onOrphanStreamDone(op) {
@@ -1398,8 +1625,7 @@ export class Hub {
         }
         if (!task.claimedBy) {
             // Nobody connected: persist so the next tab of this user can commit it, even after a restart.
-            const { claimTimer: _timer, ...plainTask } = task; // a timer object can't be written to disk
-            this.store.saveTask({ ...plainTask, claimedBy: null, raw: Buffer.concat(stream.chunks).toString('utf8'), contentType: stream.contentType, status: stream.status });
+            this.#persistTask(task, stream);
             log.info('No tabs connected; generation saved for commit when a tab reconnects.');
         }
     }
@@ -1418,8 +1644,7 @@ export class Hub {
         const op = this.ops.get(task.opId);
         if (!stream || !stream.done || !op?.pendingCommit) return;
         if (stream.status < 200 || stream.status >= 300 || (stream.bytes === 0 && !stream.truncated)) return;
-        const { claimTimer: _timer, ...plainTask } = task;
-        this.store.saveTask({ ...plainTask, claimedBy: null, raw: Buffer.concat(stream.chunks).toString('utf8'), contentType: stream.contentType, status: stream.status });
+        this.#persistTask(task, stream);
         log.info('No tabs connected; generation saved for commit when a tab reconnects.');
     }
 
@@ -1494,12 +1719,13 @@ export class Hub {
         clearTimeout(task.claimTimer);
         this.tasks.delete(task.taskId);
         this.store.deleteTask(task.handle, task.taskId);
+        this.store.deleteJournal(task.handle, task.taskId);
     }
 
     /**
      * GET /stream/:id — replays the raw upstream bytes and follows the live stream.
      */
-    handleStreamReplay(req, res) {
+    async handleStreamReplay(req, res) {
         const id = String(req.params.id || '');
         const handle = req.user.profile.handle;
         const stream = this.streams.get(id);
@@ -1507,6 +1733,10 @@ export class Hub {
         res.setHeader('X-Accel-Buffering', 'no');
         if (stream) {
             if (stream.handle !== handle) return res.sendStatus(404);
+            // Not streamed, or a model that thinks before it answers: nothing has come back yet. Wait for it, as the
+            // tab that asked would have.
+            if (!stream.status && !stream.done) await new Promise(resolve => { stream.answered.push(resolve); res.on('close', resolve); });
+            if (res.destroyed) return;
             res.setHeader('Content-Type', 'text/plain; charset=utf-8');
             res.setHeader('X-LTS-Status', String(stream.status));
             res.setHeader('X-LTS-Content-Type', stream.contentType || '');
@@ -1553,6 +1783,7 @@ export class Hub {
             return res.json({ ok: true, empty: true });
         }
 
+        task.committing = text;
         const result = await this.#enqueue(room, async () => {
             // Another request for the same task (a tab that took over after a timeout) may have finished first.
             if (this.tasks.get(task.taskId) !== task) return { duplicate: true };
@@ -1560,11 +1791,23 @@ export class Hub {
             const lines = cache.slice();
             const messageCount = lines.length - 1;
             const begin = task.begin;
+            if (this.#chatMovedOn(task, lines)) return { movedOn: true };
             let message;
             let index;
             if (begin?.message && Number.isInteger(begin.messageId) && begin.messageId >= 0) {
                 message = JSON.parse(JSON.stringify(begin.message));
                 index = Math.min(begin.messageId, messageCount);
+            } else if (['swipe', 'continue'].includes(begin?.type) && Number.isInteger(begin.messageId) && begin.messageId < messageCount) {
+                // The tab went away before the first word arrived: the message this goes into is the saved one.
+                index = begin.messageId;
+                message = JSON.parse(lines[index + 1]);
+                if (begin.type === 'swipe') {
+                    if (!Array.isArray(message.swipes) || !message.swipes.length) message.swipes = [message.mes ?? ''];
+                    if (!Array.isArray(message.swipe_info)) message.swipe_info = [];
+                    message.swipe_info[message.swipe_id ?? 0] ??= { send_date: message.send_date, gen_started: message.gen_started, gen_finished: message.gen_finished, extra: { ...message.extra } };
+                    message.swipe_id = message.swipes.length;
+                    message.send_date = new Date().toISOString();
+                }
             } else {
                 message = {
                     name: String(task.meta?.name || 'Assistant'),
@@ -1574,7 +1817,8 @@ export class Hub {
                     mes: '',
                     extra: {},
                 };
-                index = messageCount;
+                // A regenerated reply takes the place of the old one, which is still in the file.
+                index = Number.isInteger(begin?.messageId) ? Math.min(begin.messageId, messageCount) : messageCount;
             }
             const isContinue = (begin?.type || task.meta?.type) === 'continue';
             message.mes = isContinue ? `${message.mes ?? ''}${text}` : text;
@@ -1594,8 +1838,12 @@ export class Hub {
             }
             if (Array.isArray(message.swipes) && Number.isInteger(message.swipe_id)) {
                 message.swipes[message.swipe_id] = message.mes;
-                if (Array.isArray(message.swipe_info) && message.swipe_info[message.swipe_id]) {
-                    message.swipe_info[message.swipe_id] = { ...message.swipe_info[message.swipe_id], extra: { ...message.extra } };
+                if (Array.isArray(message.swipe_info)) {
+                    message.swipe_info[message.swipe_id] = { send_date: message.send_date, ...message.swipe_info[message.swipe_id], extra: { ...message.extra } };
+                    for (let i = 0; i < message.swipes.length; i++) {
+                        message.swipes[i] ??= '';
+                        message.swipe_info[i] ??= { send_date: message.send_date, extra: {} };
+                    }
                 }
             }
             message.gen_finished = new Date().toISOString();
@@ -1613,6 +1861,12 @@ export class Hub {
         });
 
         if (result.duplicate) return res.json({ ok: true, duplicate: true });
+        if (result.movedOn) {
+            log.info('A reply left over from before was dropped: its chat has been continued without it.');
+            this.#dropTask(task);
+            if (op) this.#releaseOp(op, 'moved-on');
+            return res.json({ ok: true, empty: true });
+        }
         if (result.write.status < 200 || result.write.status >= 300) {
             log.warn('Commit save failed', result.write.status, result.write.text);
             return res.status(502).json({ error: 'lts-commit-failed', status: result.write.status });
@@ -1627,6 +1881,26 @@ export class Hub {
         if (op) this.#releaseOp(op, 'committed');
         this.#broadcastRoom(room, { t: 'op.committed', room: room.local, messageId: result.messageId });
         return res.json({ ok: true, rev: room.rev, messageId: result.messageId, postprocess: committerInRoom ? 'self' : 'deferred' });
+    }
+
+    /**
+     * True if the place this reply belongs to now holds something else, for example because the chat was carried
+     * on (with Live Tab Sync off) before a left-over reply could be saved. It must not overwrite that.
+     */
+    #chatMovedOn(task, lines) {
+        const at = task.begin?.messageId;
+        const base = task.base;
+        if (!base || !Number.isInteger(at)) return false;
+        const line = lines[at + 1];
+        if (line === undefined || line === base.line) return false;
+        // The same reply, saved half-finished by its tab before it went away.
+        try {
+            const there = JSON.parse(line);
+            const ours = task.begin.message;
+            if (!there.is_user && ours && there.send_date === ours.send_date && there.name === ours.name) return false;
+            if (!there.is_user && at === lines.length - 2 && typeof there.mes === 'string' && lines.length - 1 <= base.count + 1 && sameStart(there.mes, task)) return false;
+        } catch { /* unreadable: treat as changed */ }
+        return true;
     }
 
     #loadMarkers(handle) {
@@ -1686,13 +1960,18 @@ export class Hub {
 
         const handle = req.user.profile.handle;
         const room = this.getRoom(handle, spec, req.user.directories);
-        const tab = this.clients.get(String(req.get('x-lts-tab') || '')) ?? null;
+        const tabId = String(req.get('x-lts-tab') || '');
+        // A tab that isn't connected right now is still that tab: it keeps its own reply and its own history.
+        const tab = this.clients.get(tabId) ?? (tabId ? { tabId, ws: null } : null);
         const baseRevHeader = req.get('x-lts-rev');
         let hint = '';
         try { hint = decodeURIComponent(String(req.get('x-lts-room-hint') || '')); } catch { /* ignore */ }
         // The revision only applies if the tab believes it is saving the room it joined.
         const baseRev = hint === room.local && baseRevHeader !== undefined && baseRevHeader !== '' ? Number(baseRevHeader) : undefined;
         const origin = captureOrigin(req);
+        /** The reply this save may contain: its stream had ended when the save was sent. */
+        const opAtSave = room.op;
+        const replyOf = opAtSave && opAtSave.owner?.tabId === tabId && opAtSave.stream?.done ? opAtSave.stream : null;
 
         const t0 = performance.now();
         const result = await this.#enqueue(room, async () => {
@@ -1718,7 +1997,7 @@ export class Hub {
             log.debug(`save ${room.local}${incremental ? ' (incremental)' : ''}: ${lines.length} lines, queue ${(tQueued - t0).toFixed(0)}ms, cache ${(tCache - tQueued).toFixed(0)}ms, ${incremental ? 'apply' : 'stringify'} ${(tLines - tCache).toFixed(0)}ms, diff ${(performance.now() - tLines).toFixed(0)}ms`);
             if (!diff.noop) {
                 const op = room.op;
-                if (op && (op.owner !== tab || op.orphaned || op.pendingCommit)) {
+                if (op && (!tabId || op.owner?.tabId !== tabId || op.orphaned || op.pendingCommit)) {
                     return { status: 409, json: { error: 'lts-busy', op: this.#opInfo(op) } };
                 }
                 if (baseRev !== undefined && Number.isFinite(baseRev) && this.#isStale(room, baseRev, tab)) {
@@ -1730,6 +2009,7 @@ export class Hub {
             const forward = (rest === '{}' ? '{' : rest.slice(0, -1) + ',') + `"chat":[${lines.join(',')}]}`;
             const tForward = performance.now();
             const write = await this.#writeChat(room, lines, origin, target, forward, tab, diff, hashes);
+            if (replyOf && write.status >= 200 && write.status < 300 && opAtSave.stream === replyOf) this.#noteReplySaved(opAtSave, lines);
             log.debug(`save ${room.local}: build body ${(tForward - tBody).toFixed(0)}ms, upstream+broadcast ${(performance.now() - tForward).toFixed(0)}ms`);
             return { status: write.status, text: write.text, headers: write.headers };
         });
@@ -1925,12 +2205,40 @@ export class Hub {
 
     async shutdown() {
         clearInterval(this.heartbeat);
-        for (const op of this.ops.values()) {
-            if (op.stream && !op.stream.done) {
-                op.orphaned = true;
-                this.#abortStream(op.stream, 'shutdown');
+        // Replies being received, or received but not saved yet: write what there is to disk first, so nothing
+        // depends on how much time is left. Then end them like Stop does, which lets an open tab save the reply
+        // itself while the server is still up. Whatever isn't saved by then is saved after the next start.
+        const waiting = [];
+        for (const op of [...this.ops.values()]) {
+            const stream = op.stream;
+            if (!stream) continue;
+            const task = op.task ?? this.#plainTask(op);
+            if (this.#replyUnsaved(op)) {
+                this.#persistTask(task, stream);
+                op.persisted = task;
+                if (!op.orphaned && op.owner && isOpen(op.owner.ws)) waiting.push(op);
+            }
+            if (!stream.done) {
+                stream.endReason = 'shutdown';
+                clearTimeout(stream.maxTimer);
+                stream.done = true;
+                try { stream.loopback?.request?.destroy(); } catch { /* ignore */ }
+                try { stream.upstream?.destroy(); } catch { /* ignore */ }
+                try { if (!stream.ownerRes.writableEnded) stream.ownerRes.end(); } catch { /* ignore */ }
+                for (const listener of stream.listeners) { try { listener.end(); } catch { /* ignore */ } }
             }
         }
+        const until = async (done, ms) => {
+            const end = now() + ms;
+            while (!done() && now() < end) await new Promise(resolve => setTimeout(resolve, 50));
+        };
+        await until(() => waiting.every(op => op.savedStream === op.stream.id), SHUTDOWN_REPLY_MS);
+        // Saves that already reached the plugin are finished before the server goes.
+        await until(() => ![...this.rooms.values()].some(room => room.busy), SHUTDOWN_SAVES_MS);
+        for (const op of this.ops.values()) {
+            if (op.persisted && op.savedStream === op.stream.id) this.store.deleteTask(op.persisted.handle, op.persisted.taskId);
+        }
+        this.closing = true;
         for (const [server, handler] of this.servers) server.off('upgrade', handler);
         this.servers = [];
         for (const ws of this.wss.clients) {

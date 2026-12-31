@@ -11,7 +11,7 @@ It has two parts, and **both are required**. Each has its own repository; instal
 
 **The first two numbers of the plugin's and the extension's versions must match.** Each folder has a version file in its root: `plugin-x.y.z.txt` in the plugin folder and `extension-x.y.z.txt` in the extension folder. `plugin-1.4.0.txt` with `extension-1.4.2.txt` is fine: the last number only changes for a fix to that one part. `plugin-1.4.0.txt` with `extension-1.5.0.txt` is not: update the other part too. If they don't match, SillyTavern shows a red warning on every page load.
 
-Tested against SillyTavern releases **1.19.0** and **1.20.1**. Requires Node 20+.
+Tested against SillyTavern releases **1.19.0** to **1.20.2**. Requires Node 20+.
 
 ---
 
@@ -100,8 +100,8 @@ Delete both folders (`SillyTavern/plugins/live-tab-sync-plugin` and `live-tab-sy
 Tested: with only the extension, only the plugin, neither, and then both added back again, SillyTavern chats, saves and generation all work normally and chat files are unchanged.
 
 - Live Tab Sync never writes its own data into chats, characters, presets or settings files. Every save goes through SillyTavern's normal routes, so files stay vanilla.
-- The plugin keeps a small sidecar folder, `plugins/live-tab-sync-plugin/data/`, for replies that finished while no tab was open. It goes away with the plugin folder.
-- The only trace left behind is a `liveTabSync` block of extension settings in `settings.json`, which vanilla SillyTavern ignores.
+- The plugin keeps a small sidecar folder, `plugins/live-tab-sync-plugin/data/`, for replies that finished while no tab was open, and for a reply while it is still coming in. It goes away with the plugin folder.
+- The only trace left behind is a `liveTabSync` block of extension settings in `settings.json`, which vanilla SillyTavern ignores. The browser also keeps a few small entries in its own site storage (tab identity, and any message that isn't saved yet).
 - Unfinished work (a reply waiting to be saved, a post-processing note) is thrown away if it is more than 24 hours old when the plugin starts, so nothing stale appears after you re-add it later.
 
 You can also untick **Enabled** in the extension settings, or disable the extension in the Extensions manager. If the plugin is missing, or is too old or too new for the extension to talk to, the extension shows a one-time notice and SillyTavern runs exactly as normal. If both parts can still talk but their first two version numbers differ (for example plugin 1.5.0 and extension 1.4.2), sync keeps running but every page load shows a red **version mismatch** warning, the extension's status line says which versions differ, and the browser console logs it. The warning also appears without a reload if the plugin changes while a tab is open (for example after a restart pulled a new plugin version).
@@ -120,6 +120,13 @@ You can also untick **Enabled** in the extension settings, or disable the extens
 - A tab that opens a chat mid-reply sees the text so far, then the live stream.
 - Group chats are supported. A whole group reply chain counts as one action. If the tab that started a group chain closes, another tab finishes the reply in progress and shows a notice: click it to let the remaining members reply.
 - Chat metadata syncs with the chat, including the chat's Author's Note.
+
+### Nothing gets lost
+A new message or reply normally exists only in the page until SillyTavern has saved it. Live Tab Sync covers that gap:
+- **Closing the tab right after Send:** the message still gets saved.
+- **Closing the tab when the reply has just finished**, before it was saved: the plugin saves it.
+- **Stopping or closing SillyTavern** (also a crash or power cut) during a reply: what had arrived is saved the next time a tab connects. While a reply comes in, the plugin writes it to its own folder about twice a second, and deletes that copy once the reply is in the chat.
+- **A message that couldn't be saved** (the server was gone, or the save was refused): it stays on screen, or is put back when the chat is next opened in that browser, as long as the chat hasn't been changed since. If it has, you get a notice to copy your text.
 
 ### Editing
 - **"Being edited in another tab".** While you have a message open for editing, other tabs in that chat show a small label on it, "Being edited in another tab", whether or not they're editing themselves. Nothing is blocked: another tab can still edit, delete or swipe that message. **The first save wins.** If someone else saves that message first, your edit box closes and a notice offers your typed text back. When you start editing a message that's already open elsewhere, a short notice tells you so.
@@ -240,7 +247,7 @@ Measured on one machine, editing the last message and saving (median of several 
 - **World Info editor:** two tabs editing the same book at once is last-save-wins. The other tab's editor reloads the book.
 - **Presets changed directly on disk** (not through a tab) need a page reload to appear.
 - **Extensions that add their own buttons** to messages when they're rendered won't add them in spectator tabs until the chat is reopened, unless you enable those events.
-- **A server restart** while a reply is generating loses that reply, the same as vanilla.
+- **A server restart** while a reply is generating ends that reply. What had arrived by then is kept (see Nothing gets lost), but the rest isn't generated.
 - The prompt inspector ("?" on a message) only has data in the tab that generated the message. SillyTavern stores it per browser.
 - Duplicating a browser tab gives the copy a new identity automatically.
 - The regex scripts editor list in another tab updates the next time it's opened. The scripts themselves apply immediately.
@@ -248,6 +255,22 @@ Measured on one machine, editing the last message and saving (median of several 
 
 ## Changelog
 Newest first. Each plugin release is followed by the extension releases made while it was the latest plugin. The first two numbers of the plugin and extension versions must match.
+
+### 1.6
+**Plugin 1.6.0**: Replies and messages under heavy load, and when tabs or SillyTavern are closed. Tested on SillyTavern 1.20.2.
+  - **Fixed:** a reply was lost if its tab closed after it finished but before it was saved.
+  - **Fixed:** a reply in progress was lost when SillyTavern was stopped, crashed or was killed. What had arrived is now kept and saved after the next start. On a normal stop, saves already under way are finished first.
+  - **Fixed:** a reply without streaming, or from a model that takes a while to answer, was thrown away if its tab closed before the answer started. If the tab closed that early during a swipe, regenerate or continue, the reply could also land in the wrong place.
+  - **Fixed:** a message sent while another tab's save was still being written could be refused as out of date.
+  - **Fixed:** a tab that was too busy to answer for a few seconds could lose hold of its own reply. As long as the reply still reaches the page, the tab keeps it.
+  - **Fixed:** after a restart, two open tabs could both run the "message received" follow-ups (TTS, summaries) for the same reply.
+  - A closed tab is recognised within about a second, so the chat no longer stays "busy" for a while when you reopen it.
+- **Extension 1.6.0**: Smooth Send and Stop buttons, and no lost messages.
+  - **Fixed:** Send and Stop could show next to each other, mostly under load. Stop now replaces Send the moment you send, whatever the server or other extensions are doing, and pressing it that early works.
+  - **Fixed:** a new message could disappear if the page or SillyTavern was closed, or the save was refused, before it was saved (see Nothing gets lost).
+  - **Fixed:** a chat reload during a long reply (for example because the file changed on disk) could wipe the reply being written. The reload now waits for the reply.
+  - **Fixed:** a message sent right after a reply, or while an extension ran a background request, could go without sync: other tabs didn't show it live, and it wasn't finished if its tab closed.
+  - **Smoother in other tabs:** a finished reply is updated in place instead of being removed and added again, and the Stop button goes away sooner.
 
 ### 1.5
 **Plugin 1.5.1**: A reply finished by another tab after the tab that started it closed now keeps its real thinking time ("Thought for 7 seconds" instead of "Thought for some time"). The plugin times it from when each part of the reply arrived, counted from the request until the reply text starts, like SillyTavern does. Fixed: for a swipe or reroll finished this way, the thinking (and its time) from the swipe being replaced could be kept when the new reply had none of its own.

@@ -55,7 +55,8 @@ export async function init(router) {
     router.get('/status', (req, res) => res.json(hub.status(req.user.profile.handle)));
     router.post('/proxy/generate', wrap((req, res) => hub.handleGenerate(req, res)));
     router.post('/proxy/save', wrap((req, res) => hub.handleSave(req, res)));
-    router.get('/stream/:id', (req, res) => hub.handleStreamReplay(req, res));
+    router.get('/stream/:id', wrap((req, res) => hub.handleStreamReplay(req, res)));
+    router.post('/stop', (req, res) => hub.handleStopRequest(req, res));
     router.post('/commit', wrap((req, res) => hub.handleCommit(req, res)));
 
     log.info(`v${VERSION} loaded (protocol ${PROTOCOL}).`);

@@ -2,7 +2,7 @@ import { st } from './st.js';
 
 export const PLUGIN_BASE = '/api/plugins/live-tab-sync';
 export const PROTOCOL = 2;
-export const VERSION = '1.5.4';
+export const VERSION = '1.6.0';
 export const SETTINGS_KEY = 'liveTabSync';
 
 export const DEFAULT_LIVE_KEYS = [
@@ -78,6 +78,11 @@ export const state = {
     live: null,
     replaying: false,
     lastResyncAt: 0,
+    lastConnectedAt: 0,
+    /** The chat is being reloaded from the server. */
+    reloading: false,
+    /** Send was pressed and SillyTavern hasn't got as far as showing its Stop button yet: { at, stopped }. */
+    early: null,
     /** Features the server plugin reported (from /info and the welcome message). */
     features: [],
 };

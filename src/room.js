@@ -5,6 +5,7 @@ import { emitSpectator, fire } from './api.js';
 import { refreshAuthorsNoteUi, refreshDataBank } from './entities.js';
 import { beforePatch, afterPatch, afterReload, applyOfflineEdits, setFlushHook } from './editing.js';
 import * as inc from './inc-save.js';
+import * as unsaved from './unsaved.js';
 
 let pendingJoinCheck = false;
 let renderScheduled = false;
@@ -44,6 +45,7 @@ socket.on('joined', async (msg) => {
     // A reload is in progress: this reply describes the chat as it was before. The reload rejoins when it's done.
     if (resyncRunning) return;
     room.joined = true;
+    room.pending = !!msg.pending;
     room.rev = msg.rev;
     if (typeof msg.size === 'number') room.size = msg.size;
     room.members = msg.members;
@@ -102,6 +104,12 @@ socket.on('joined', async (msg) => {
         await runPostprocess(msg.postprocess.messageId, msg.room, { groupChain: !!msg.postprocess.groupChain });
     }
     fire('room-changed', { key: room.local });
+    unsaved.restore();
+});
+
+// A reply left over from a closed tab or a stopped server is in the chat now.
+socket.on('op.committed', (msg) => {
+    if (state.room?.local === msg.room) state.room.pending = false;
 });
 
 socket.on('presence', (msg) => {
@@ -153,7 +161,7 @@ export function updateBusyUi() {
         try { script.deactivateSendButtons(); } catch { /* ignore */ }
     } else if (!busy && busyUiActive) {
         busyUiActive = false;
-        if (!st.isSendPress && !st.streamingProcessor) {
+        if (!st.isSendPress && !st.streamingProcessor && !state.early) {
             // Mirror activateSendButtons() without hideStopButton()'s GENERATION_ENDED emit.
             $('#mes_stop').css({ display: 'none' });
             delete document.body.dataset.generating;
@@ -364,6 +372,22 @@ async function fullReprint() {
     }
 }
 
+/**
+ * The saved reply is about to replace its live preview. The preview's message stays on screen and is updated in
+ * place, as in the tab that generated it, instead of being taken out and added again (which made the chat jump).
+ */
+function settleLive(msg) {
+    const live = state.live;
+    if (!live) return;
+    const count = msg.items?.length ?? 0;
+    const el = document.querySelector(`#chat .mes[mesid="${live.messageId}"]`);
+    const covers = live.messageId >= msg.start && live.messageId < msg.start + count;
+    const inPlace = live.isNew
+        ? live.messageId === st.chat.length - 1 && msg.start + msg.deleteCount === live.messageId
+        : msg.deleteCount === count;
+    clearLive(!(el && covers && inPlace), 'saved');
+}
+
 async function rerenderChange(start, removed, inserted, oldLength) {
     const atBottom = isNearBottom();
     const chat = st.chat;
@@ -375,6 +399,14 @@ async function rerenderChange(start, removed, inserted, oldLength) {
                 rerenderOne(i);
                 ids.push(i);
             }
+        }
+    } else if (start >= first && start + removed === oldLength && chat.length - start <= 60) {
+        // The end of the chat changed: update what is on screen, add what is new, remove what is gone.
+        $('#chat .mes').filter((_, el) => Number(el.getAttribute('mesid')) >= chat.length).remove();
+        for (let i = start; i < chat.length; i++) {
+            if (document.querySelector(`#chat .mes[mesid="${i}"]`)) rerenderOne(i);
+            else script.addOneMessage(chat[i], { forceId: i, scroll: false, showSwipes: false });
+            ids.push(i);
         }
     } else if (start < first || chat.length - start > 60) {
         await fullReprint();
@@ -419,7 +451,7 @@ socket.on('chat.patch', async (msg) => {
         // We own a generation in this room; a patch from elsewhere means our state is stale.
         log.warn('unexpected patch while owning an operation');
     }
-    clearLive(true, 'saved');
+    settleLive(msg);
     const editInProgress = beforePatch();
     const chat = st.chat;
     const oldLength = chat.length;
@@ -437,6 +469,7 @@ socket.on('chat.patch', async (msg) => {
     room.rev = msg.rev;
     if (typeof msg.size === 'number') room.size = msg.size;
     inc.onPatch(room.local, msg);
+    unsaved.noteChat(room.local);
 
     if (msg.header) {
         try {
@@ -524,16 +557,26 @@ async function doResync(reason) {
     if (wait > 0) await sleep(wait);
     state.lastResyncAt = Date.now();
     log.debug('resync', reason);
+    // Never replace the chat under a reply this tab is generating: its text would have nowhere to go. While the
+    // chat is still being reserved nothing has been added yet, so that is a good moment.
+    const spot = specKey(currentSpec());
+    // A finished reply is saved first too (if that save is refused, the reply is put back after the reload).
+    const generating = () => st.isSendPress || state.op?.awaitSave || (st.streamingProcessor && !st.streamingProcessor.isFinished && !st.streamingProcessor.isStopped);
+    for (let i = 0; i < 20 * 60 * 10 && generating(); i++) await sleep(100);
+    for (let i = 0; i < 100 && script.isChatSaving; i++) await sleep(100);
+    if (specKey(currentSpec()) !== spot) return; // another chat was opened meanwhile
     clearLive(false, 'reload');
     const editInProgress = beforePatch();
-    for (let i = 0; i < 50 && (st.isSendPress || script.isChatSaving); i++) await sleep(100);
+    if (reason !== 'denied') unsaved.captureLocal();
     pendingJoinCheck = true;
+    state.reloading = true;
     try {
         await script.reloadCurrentChat();
     } catch (error) {
         log.warn('reloadCurrentChat failed', error);
     } finally {
         pendingJoinCheck = false;
+        state.reloading = false;
     }
     await afterReload(editInProgress);
     syncRoom(true, true);

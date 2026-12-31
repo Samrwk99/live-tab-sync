@@ -100,6 +100,7 @@ function handleMessage(msg) {
         try { sessionStorage.setItem('lts-tab-id', msg.tabId); } catch { /* ignore */ }
         state.epoch = msg.epoch;
         state.connected = true;
+        state.lastConnectedAt = Date.now();
         if (msg.version) checkPluginVersion(String(msg.version));
         if (Array.isArray(msg.features)) state.features = msg.features.map(String);
         state.transport = conn?.kind ?? 'ws';
@@ -107,7 +108,7 @@ function handleMessage(msg) {
         wsFailures = 0;
         log.debug('connected', conn?.kind, msg);
         for (const fn of onConnectCallbacks) {
-            try { fn({ resumed: msg.resumed, epochChanged: !!previousEpoch && previousEpoch !== msg.epoch }); } catch (error) { log.error(error); }
+            try { fn({ resumed: msg.resumed, ownedOp: msg.ownedOp ?? null, epochChanged: !!previousEpoch && previousEpoch !== msg.epoch }); } catch (error) { log.error(error); }
         }
         return;
     }
@@ -125,6 +126,7 @@ function handleMessage(msg) {
 function onClosed(mine, openedOk) {
     if (conn !== mine) return;
     const wasConnected = state.connected;
+    if (wasConnected) state.lastConnectedAt = Date.now();
     state.connected = false;
     conn = null;
     if (mine.kind === 'ws' && !openedOk) {
@@ -348,6 +350,15 @@ export function disconnect() {
     conn = null;
     try { current?.close(); } catch { /* ignore */ }
     state.connected = false;
+}
+
+/** The page is closing: tell the server, so it doesn't wait for this tab to come back. */
+export function sendBye() {
+    if (!conn || !state.connected) return;
+    try {
+        if (conn.kind === 'ws') conn.send({ t: 'bye' });
+        else originalFetch(`${PLUGIN_BASE}/send`, { method: 'POST', keepalive: true, headers: headers(), body: JSON.stringify({ tabId: state.tabId, msg: { t: 'bye' } }) }).catch(() => { });
+    } catch { /* ignore */ }
 }
 
 export function isOpen() {
